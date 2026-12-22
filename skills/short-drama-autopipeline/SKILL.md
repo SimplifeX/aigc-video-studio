@@ -1,8 +1,8 @@
 ---
 name: short-drama-autopipeline
-description: 端到端全自动 AI 短剧制作流水线：从参考片或剧本出发，经角色资产表、moss 资产（三视图/场景）、qwen-image 参考分镜、选帧、H3 视频（原生音画）、到 ffmpeg/PIL 装配出带字幕的成片。适用于用户要求「复刻某条视频」「全自动做一条短剧」「出成片」等从零到 mp4 的完整任务。含无限画布 MCP 操作规范、收片判真规则、断点续跑与全部实测结论。
-version: 1.2.1
-updated: 2026-12-17
+description: 端到端全自动 AI 短剧制作流水线：从参考片或剧本出发，经角色资产表、moss 资产（三视图/场景）、qwen-image 参考分镜、选帧、H3 视频（原生音画）、到 ffmpeg/PIL 装配出成片。适用于用户要求「复刻某条视频」「全自动做一条短剧」「出成片」等对白/叙事/动作迁移类任务（含无限画布 MCP 规范、收片判真与断点续跑）；AI 电影级真动态音乐 MV 请走 ai-mv-film-studio，纯本地代码零画布 MV 请走 code-mv-studio。
+version: 2.0.0
+updated: 2026-12-22
 agent_created: true
 dependencies:
   required: []

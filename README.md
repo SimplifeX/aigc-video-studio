@@ -1,190 +1,147 @@
-# short-drama-autopipeline
+# aigc-video-studio
 
-端到端 AI 短剧制作流水线。从一条参考片或一份剧本出发，自动走完「角色资产 → 场景/三视图 → 参考分镜 → 选帧 → H3 视频（原生台词）→ 装配成片 mp4」。
+端到端 AIGC 视频制作多技能套件与 Antigravity 原生插件（由原 `short-drama-autopipeline` 原地演进升级而来）。
 
-- **版本**：1.2.1（2026-12-17）
-- **适用**：竖屏/横屏短剧、复刻某条视频的结构与画质、同 IP 多集量产、音色克隆、动作迁移与焦段运镜教学 Demo
-- **不适用**：单镜头试片（直接用 H3 单技能更快）、需要精确帧级剪辑控制
+一套仓库覆盖 **3 条互相正交、零规则冲突的视频创作产线**，外层按 Antigravity Plugin 标准统一管理版本与发版，内层保持 3 个独立轻量 Skill 按需精准触发。
 
----
-
-## 一、先看你能不能满足前置条件
-
-这套流水线不是纯本地工具，它依赖三样东西，缺一样就跑不通：
-
-| 依赖 | 用途 | 怎么检查 |
-|---|---|---|
-| **无限画布 + 平台网关** | 出图、出视频的全部算力都走这里 | 能打开画布网页并登录 |
-| **Node.js 18+** | 挂载画布 MCP（`npx`） | `node -v` |
-| **ffmpeg / ffprobe** | 量参数、抽音轨、拼片、加字幕 | `ffmpeg -version` |
-| **Python 3.9+** | 五个辅助脚本 | `python -V` |
-
-> **ffmpeg 没有的话**：Windows 用 `winget install Gyan.FFmpeg`，macOS 用 `brew install ffmpeg`。
-> 装完必须新开一个终端，`ffmpeg -version` 能出东西才算成功。
+- **当前版本**：`2.0.0`（2026-12-22）
+- **兼容宿主**：Antigravity（原生 Plugin 或独立 Skill）、WorkBuddy、Cursor、Claude Code、Codex 等支持 `SKILL.md` 规范的 Agent 客户端
 
 ---
 
-## 二、三步装好
+## 一、三大产线与路由矩阵
 
-### 1. 放到技能目录
+| 技能名称 | 核心定位 | 技术栈与工作流特征 | 触发示例 |
+| :--- | :--- | :--- | :--- |
+| **[`short-drama-autopipeline`](./skills/short-drama-autopipeline/SKILL.md)** | **AI 短剧、视频复刻、动作迁移与焦段运镜** | 无限画布（`moss-image` / `qwen-image-2.1` / `minimax-h3` 原生音画 `generateAudio: true`）+ Qwen3-TTS / H3 Ref2VA 音色克隆 + Stage 5.5 导演级 0.5s 同屏自审 + FFmpeg/PIL 装配 | 「复刻这条短剧」「全自动做一集竖屏短剧」「做 20/50/85mm 与运镜演示」「用全能参考换人」 |
+| **[`ai-mv-film-studio`](./skills/ai-mv-film-studio/SKILL.md)** | **AI 电影级真动态音乐 MV** | 无限画布（3 张 `moss-image` 3K 视觉圣经 + `qwen` 单参考同构改图 + `minimax-h3` 100% 静音真动态 `generateAudio: false`）+ Remotion 帧级剪辑、双语字效、无硬框羽化回闪、420px 小屏复核与 48kHz 原曲 0dB 直通 | 「按这首歌做一支电影级 AI MV」「做定格/绘本风全真动态 MV」「对 MV 做连贯性返修」 |
+| **[`code-mv-studio`](./skills/code-mv-studio/SKILL.md)** | **纯本地代码程序化 MV（零画布）** | 零调用扩散模型：① Remotion 60fps 动效排版 / VibeMotion（多场景空间穿行 + 指数缓动）；② Node.js + Puppeteer + p5.js WEBGL 2.5D 立体绘本（4 进程并发管道直出 FFmpeg + 真双缓冲弯曲翻页 + BPM 防抽搐）+ 画面 OCR 风控 | 「不用画布做 MV」「做一支 60fps VibeMotion」「做立体书/立体绘本 MV」 |
 
-**WorkBuddy / Cursor / Claude Code 用户**，解压到用户级技能目录：
+> **为什么拆成 3 个独立 Skill 而非揉成 1 个？**
+> 短剧需要 `generateAudio: true` 与声音克隆防抢词；AI 电影 MV 强制 `generateAudio: false` 直通 48kHz 原曲配 Remotion 双语字效；纯代码 MV 完全不碰画布 MCP。拆成 3 个 Skill 既避免规则互相打架，又能利用渐进式披露保持每个主入口仅 33–77 行。
 
-```
-Windows:  %USERPROFILE%\.workbuddy\skills\short-drama-autopipeline\
-macOS:    ~/.workbuddy/skills/short-drama-autopipeline/
-```
+---
 
-解压后确认这个路径下能直接看到 `SKILL.md`（不要再套一层文件夹）。
+## 二、前置环境
 
-**其他 Agent 客户端**：放到它约定的 skill / rules 目录即可，本技能不依赖特定宿主。
+| 依赖 | 适用技能 | 检查命令 |
+| :--- | :--- | :--- |
+| **无限画布 + 平台网关** | `short-drama-autopipeline`、`ai-mv-film-studio` | 打开画布网页并连接 Agent |
+| **Node.js 18+** | 画布 MCP（`npx`）、Remotion、Puppeteer/p5.js | `node -v` |
+| **FFmpeg / ffprobe** | 全部 3 个技能（封装、响度、裁切、抽帧） | `ffmpeg -version` |
+| **Python 3.9+** | `short-drama-autopipeline` 五个辅助脚本、`faster_whisper` 词级打轴 | `python3 -V` |
 
-### 2. 装 Python 依赖
+---
+
+## 三、快速安装
+
+### 方式 1：从 GitHub Release 下载（最简单）
+
+每次 Release 都会自动打包 **4 个压缩包**，按需下载：
+- **Antigravity 整套插件包**：下载 `aigc-video-studio-vX.Y.Z.zip`，解压到 `~/.gemini/config/plugins/`（确认 `~/.gemini/config/plugins/aigc-video-studio/plugin.json` 存在）。
+- **单技能独立包**（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 单装）：下载对应的 `<skill>-vX.Y.Z.zip`，解压到客户端技能目录（确认 `<技能目录>/<skill>/SKILL.md` 直接可见）。
+
+### 方式 2：从源码仓库一键同步（推荐给维护者）
 
 ```bash
-cd <技能目录>
+git clone https://github.com/SimplifeX/aigc-video-studio.git
+cd aigc-video-studio
+
+# 同步为独立全局技能（默认写入 ~/.gemini/config/skills/）
+sh ./scripts/install.sh
+
+# 或安装为 Antigravity 统一插件（写入 ~/.gemini/config/plugins/aigc-video-studio/）
+sh ./scripts/install.sh --plugin
+
+# 或指定其他客户端技能目录（例如 WorkBuddy）
+sh ./scripts/install.sh --target ~/.workbuddy/skills
+```
+
+> **避免重复加载提示**：在 Antigravity 中，请二选一（要么用 `skills/` 独立安装，要么用 `plugins/` 整包安装），不要在两处同时放同名技能。
+
+### 方式 3：安装依赖与环境自检（`short-drama-autopipeline`）
+
+```bash
+cd skills/short-drama-autopipeline
 pip install -r requirements.txt
-```
-
-### 3. 建配置文件
-
-```bash
-cd <技能目录>
 cp config.example.json config.json
+python3 scripts/preflight.py --config config.json
 ```
 
-`config.json` 已经预置了画布域名（`canvas.simplife.icu`），**一般不用改**。只有在你访问的是其它实例时，才需要改 `canvas.origin`。
-
----
-
-## 三、装完必须做一次自检
+运行全仓库校验（YAML 元数据 + 零本机路径泄漏 + 9 项回归单测）：
 
 ```bash
-cd <技能目录>
-python scripts/preflight.py --config config.json
-```
-
-六项全绿（`OK` / `INFO` / `SKIP`）才算装好。看到 `FAIL` 先修，不要带着问题开工。
-
-想更彻底一点，跑一遍脚本回归测试（9 项，约 10 秒）：
-
-```bash
-python -m unittest discover -s tests -v
+python3 scripts/release_check.py
 ```
 
 ---
 
-## 四、连上画布（最容易漏的一步）
+## 四、连接无限画布 MCP（前两个技能必做）
 
-**MCP 工具出现在列表里 ≠ 已经连上网页画布。** 这两步都要做：
+**MCP 工具出现在列表里 ≠ 已连上网页画布。** 两步都要完成：
 
-1. **挂载 MCP**（在 Agent 的 MCP 配置里加）：
-
-```json
-{
-  "mcpServers": {
-    "infinite-canvas": {
-      "command": "npx",
-      "args": ["-y", "@basketikun/canvas-agent@latest", "mcp"]
-    }
-  }
-}
-```
-
-Claude Code / Codex 用户可以直接：
-
-```bash
-claude mcp add --scope user --transport stdio infinite-canvas -- npx -y @basketikun/canvas-agent@latest mcp
-codex mcp add infinite-canvas -- npx -y @basketikun/canvas-agent@latest mcp
-```
-
-2. **连本地桥**：终端跑 `npx -y @basketikun/canvas-agent@latest`，记下输出的 `Local URL` 和 `Connect token`，然后在**画布网页右上角点 Agent**，填进去。
-
-3. **验证**：让 Agent 调一次 `canvas_get_state`，能返回节点列表才算真连上。
+1. **挂载 MCP**：
+   ```json
+   {
+     "mcpServers": {
+       "infinite-canvas": {
+         "command": "npx",
+         "args": ["-y", "@basketikun/canvas-agent@latest", "mcp"]
+       }
+     }
+   }
+   ```
+   Claude Code / Codex 快捷命令：
+   ```bash
+   claude mcp add --scope user --transport stdio infinite-canvas -- npx -y @basketikun/canvas-agent@latest mcp
+   codex mcp add infinite-canvas -- npx -y @basketikun/canvas-agent@latest mcp
+   ```
+2. **连接本地桥**：终端运行 `npx -y @basketikun/canvas-agent@latest`，在画布网页右上角点击 **Agent** 填入 `Local URL` 与 `Connect token`，让 Agent 实测调一次 `canvas_get_state` 返回节点列表即算连通。
 
 ---
 
-## 五、怎么用
+## 五、目录结构
 
-装好之后不需要记命令，直接用自然语言提需求，例如：
-
-- 「照着这条视频做一版，30 秒，竖屏」+ 参考片
-- 「用这个剧本出一集，10 个镜头」
-- 「把上次的《XXX》第 3 集做出来」
-
-Agent 会自己按七段流程推进。你需要在几个验收点做判断：角色资产表、选帧、成片验收。
-
-**完整的流程、判真规则和踩坑结论都在 `SKILL.md` 与 `references/` 里，Agent 会自己读，你不用先背。**
-
----
-
-## 六、开始前必须知道的十件事
-
-1. **开工前先对齐四项开关与台词脱敏（默认纯净画面）。** 拆解完参考片后，先确认选角映射、喜剧/情绪风格、**是否加字幕/后期花字/AI 角标**、音频路线以及粗口/敏感词谐音替换；电影写实画风默认纯净，不擅自叠多余贴纸或角标。
-
-2. **生成阶段零文字、零 BGM；纯配乐与舞蹈动作迁移片直通原音轨。** 视频里不会烧字幕，也不会配乐；因 H3 `BasicGuider (cfg=1)` 无负面分支，定机位优先用正面锁定句勿堆长串否定清单；无对白纯配乐片与舞蹈动作迁移片在后期直接丢弃 H3 音轨、无损直通原片音轨。
-
-3. **真实地标先实证、固定场景定锚锁位、因果链不割裂。** 现实城市地标严禁纯文字盲生（必出建筑幻觉），先拉真实高清实拍图再用 `qwen-image-2.1` 挂参考重绘；同一室内/吧台多镜以 1 张定锚成帧作底图防角色站坐/左右瞬移；喜剧动作桥段按 0.5s 密抽帧拆清因果链，强因果优先用 6–8s 单镜拍完。
-
-4. **时长拿不到整秒，`seconds: 15` 不可直接用。** H3 按 `17k+5` 帧走（4s→4.458s，5s→5.167s，14s→14.375s，15s 溢出至 15.083s 越上限），**每镜会多出 0.2–0.5 秒**，靠后期裁剪气口或轻微提速压回来。
-
-5. **声音克隆双引擎：≥24kHz 全频干声 + 禁写冲突声线词。** 参考音色须切 3–10s ≥24kHz 无 ID3 头的纯净干声（勿压 16kHz 丢高频）；**Qwen3-TTS（`base`）**10–15s 极速 1:1 贴脸适合平稳/冷面旁白，**H3 Ref2VA（`<Audio 1>`）**情绪起伏与爆发力更强（提示词严禁叠加与原声矛盾的音色形容词）。
-
-6. **画布按三区泳道排版，图/视双线并行 + 阶段预览。** 开工即按「顶部资产区 + 中部每镜一行主泳道 + 右侧归档区」落位，零重叠、随手清废节点；首批首帧验收完立刻入队 H3 视频与后续生图并行，≥10 镜项目边跑边出阶段预览版。
-
-7. **判定成败只看 bytes；连线扇出最多 4 个且副本禁空节点。** 页面提示「生成已中断」多数是假报警，**重推前先查 `bytes > 0`**；建扇出副本必须完整复制 `storageKey + content + images` 元数据；大视频/4K 原图若 `filePath` 建空节点则人工拖入网页画布；`qwen` 改图宕机时可由 `moss` 资产直挂 H3 Ref2VA 降级出片。
-
-8. **防崩脸、运镜词典与 Ref2VA 超时边界。** 实测画布 `vquality: "1080"` 本质仅 768p 级（`736×1344` / `1344×736`，比 720p 仅多 12.6% 像素，锐度几乎持平），日常统一用 `"720"`；防崩脸靠构图避小正面脸 + 收敛运镜 + `videoPreset: "final"`（20 步）；焦段与 11 种运镜见 `references/camera-lexicon.md`；10s 720p 参考视频动作迁移逼近 30 分钟超时线，须先 4s 验脸再单条独享队列。
-
-9. **双人对话优先拆正反打防抢词。** 前景角色占画幅过大时极易把他人台词安到自己嘴上，重要对白拆单人正反打；画外音须显式锁画面人物全程紧闭双唇静音。
-
-10. **交付前必过 Stage 5.5 导演级主动自审。** 复刻片必做 **0.5s 步长原片 vs 成片同屏对照** + 逐镜三帧 & 人脸 1:1 放大 + 切点前后 0.3s 微修（切净起手闷响、防尾字截断）+ 音轨实听，成片同步交付至用户可见目录（如 `~/Movies/AIGC/`）。
-
----
-
-## 七、出问题怎么办
-
-| 现象 | 先查什么 |
-|---|---|
-| 提交后什么都没发生 | 模型 ID 是不是写死了 → 用 `workbench_*_get_config` 读当前值 |
-| 画布工具调用成功但没反应 | MCP 挂了但网页没连 → 回到第四节第 2 步 |
-| 收片收到错图 | `state.json` 里节点有没有 `storageKey`；跑 `collect_blobs.py` 看 stderr 告警 |
-| 字幕是方块/乱码 | 中文字体没探到 → `preflight.py` 第 6 项 |
-| 成片比参考片长 | 每镜的帧网格多出 0.2–0.5 秒 → Stage 6 用 `setpts` 压缩，同时**字幕时间轴要重排** |
-
-先跑 `preflight.py`，它通常能直接指出问题在哪。搞不定找维护者，附上 `preflight.py` 的完整输出。
-
----
-
-## 八、目录说明
-
-```
-SKILL.md              七段流程 + 硬规则（Agent 主入口）
-config.example.json   配置模板（复制成 config.json 使用）
-requirements.txt      Python 依赖
-references/           各段细则：分镜、H3 参数、焦段与 11 种运镜词典、装配自审、画布操作、断点续跑
-references/h3/        H3 提示词工程手册（按任务分章加载）
-scripts/              五个辅助脚本
-tests/                9 项回归测试
+```text
+aigc-video-studio/
+├── plugin.json                         # Antigravity 原生插件清单
+├── README.md                           # 套件总览与安装指南
+├── CHANGELOG.md                        # SemVer 版本演进记录
+├── scripts/
+│   ├── install.sh                      # 一键本地安装/同步脚本
+│   └── release_check.py                # 发版前自动护栏校验（路径/YAML/单测）
+└── skills/
+    ├── short-drama-autopipeline/       # 技能 1：AI 短剧与视频复刻流水线
+    │   ├── SKILL.md
+    │   ├── config.example.json
+    │   ├── requirements.txt
+    │   ├── references/                 # 分镜、H3 参数、焦段与 11 种运镜、自审装配、画布操作、断点续跑
+    │   ├── scripts/                    # preflight / character_check / collect_blobs / contact_sheet / f0_check
+    │   └── tests/                      # 9 项回归测试
+    ├── ai-mv-film-studio/              # 技能 2：AI 电影级真动态 MV 工作流
+    │   ├── SKILL.md
+    │   └── references/                 # 连续性、60+ 镜调度、越界体检与 420px 复核
+    └── code-mv-studio/                 # 技能 3：零画布纯代码程序化 MV 工作流
+        ├── SKILL.md
+        └── references/                 # Remotion 60fps VibeMotion & Puppeteer/p5.js 立体绘本
 ```
 
 ---
 
-## 九、已知限制
+## 六、已知边界速查
 
-- **手册基于 2026-08-31 的官方文档快照**。官方字段/参数更新后需要重新核对 `references/h3/90-official.md`。
-- **帧网格表 11–14 秒档为推算值**，首次跑到这些档位请核对返回的 `durationMs`。
-- **清晰度实测上限约 768p（非真 1080p）**：同首帧 A/B 实测表明，传 `vquality: "1080"` 实际仅输出 `736×1344`（横 `1344×736`），比 `"720"`（`704×1248` / `1248×704`）仅多 12.6% 像素且锐度几乎持平；日常推荐全片统一使用 `"720"`。
-- **手册里的并发/扇出数字是某一时刻的观测值**，渠道升级后要重测，不要当常量。
+- **H3 清晰度实测上限约 768p（非真 1080p）**：同首帧 A/B 实测表明，画布 `vquality: "1080"` 实际仅输出 `736×1344`（横 `1344×736`），比 `"720"`（`704×1248` / `1248×704`）仅多 12.6% 像素且锐度几乎持平；日常推荐统一使用 `"720"`，防崩脸靠构图/运镜与 `videoPreset: "final"`。
+- **H3 时长遵循 `17k+5` 帧网格（24fps）**：最短档 `4s→4.458s`，`seconds: 15` 溢出至 `15.083s` 越官方上限，贴上限请传 `14`（`14.375s`）。
+- **`qwen-image-2.1` 单参考优先**：相邻镜同构改图优先用 1-ref 单参考（20–35s 稳出），双参考若 `loading` 超 4 分钟无字节立即切单参考。
+- **FFmpeg 字幕路线自适应**：Homebrew 精简版 `ffmpeg` 不含 `libass`/`drawtext`，`preflight.py` 会自动切至 PIL 透明 PNG `overlay`；如需原生字幕滤镜可另装 `ffmpeg-full`。
 
 ---
 
-## 十、致谢与开源项目
+## 七、致谢与开源项目
 
-本技能的完整流水线基于以下优秀的开源项目与社区生态构建，特此致谢：
+本套件基于以下优秀开源项目与社区生态构建，特此致谢：
 
-- **[@basketikun/infinite-canvas](https://github.com/basketikun/infinite-canvas)**（by @basketikun）— 提供开源无限画布工作台与 `@basketikun/canvas-agent` MCP 桥接能力，是本流水线的画布编排与资产交互底座。
-- **[@MiniMax-AI/MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3)** — 提供 MiniMax H3 开源音画视频生成模型及官方提示词规范（`references/h3/` 基于其官方文档整理）。
-- **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** / **[Comfy-Org](https://github.com/Comfy-Org)** — 提供底层工作流推理引擎与官方模型模板生态。
-- **[FFmpeg](https://github.com/FFmpeg/FFmpeg)** & **[Pillow](https://github.com/python-pillow/Pillow)** — 提供音视频分析、字幕压制、联系表生成与后期成片装配能力。
-
+- **[@basketikun/infinite-canvas](https://github.com/basketikun/infinite-canvas)**（by @basketikun）— 无限画布工作台与 `@basketikun/canvas-agent` MCP 桥接底座。
+- **[@MiniMax-AI/MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3)** — MiniMax H3 开源音画视频生成模型及官方提示词规范。
+- **[Remotion](https://github.com/remotion-dev/remotion)** & **[p5.js](https://github.com/processing/p5.js)** — 程序化视频剪辑、双语动态字效与 2.5D 立体绘本渲染引擎。
+- **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** / **[faster-whisper](https://github.com/SYSTRAN/faster-whisper)** / **[FFmpeg](https://github.com/FFmpeg/FFmpeg)** / **[Pillow](https://github.com/python-pillow/Pillow)** — 推理后端、词级打轴与音视频封装基础设施。

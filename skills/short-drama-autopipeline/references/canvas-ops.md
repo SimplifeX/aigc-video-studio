@@ -69,12 +69,18 @@
    - 上传本地图片附件作参考图时，统一用 `canvas_create_attachment_nodes`，严禁自建空图片占位节点；
    - 导入本地参考音频时，用 `canvas_create_node(nodeType="audio", filePath="<绝对路径>")`，或在 `canvas_generate_audio` 中直接传 `audioRefFilePath` 自动导入并连线；
    - **大体积本地视频 / 4K 原图导入兜底**：若 `canvas_create_node(filePath=...)` 导入 MB 级参考视频或 4K 原图时生成空节点，不要反复空撞，直接请用户将文件拖入已打开的网页画布，再由 Agent 接管读取节点 ID 并连线。
-2. **改图通道异常时的降级路径**：若 `qwen-image-2.1` 多参考改图（`n_refs > 0`）持续报 `改图失败：` 而同渠道 `minimax-h3` 视频健康，可绕开静态首帧改图，直接将 Stage 2 的 `moss` 资产挂入 H3 `videoMode: "reference"` 直出视频（并控制并发防上游 OOM）。
+2. **生图并发、单参考优先与改图通道降级**：
+   - 批量生图每批建议 `≤ 4` 张（避免同毫秒触发导致配置停在 `idle`；若出现无参考节点停在 `idle`，用 `canvas_run_generation` 逐一补触）；
+   - `qwen-image-2.1` 做相邻镜同构状态改图时，优先采用 **单参考（1-ref 锚定原 3K 节点 + 精准描述）**，约 20–35s 稳快出图；双参考若 `loading` 超 4 分钟无字节，立即改单参考重提；
+   - 若 `qwen-image-2.1` 多参考改图（`n_refs > 0`）上游持续报 `改图失败：` 而同渠道 `minimax-h3` 视频健康，可绕开静态首帧改图，直接将 Stage 2 的 `moss` 资产挂入 H3 `videoMode: "reference"` 直出视频（并控制并发防上游 OOM）。
 3. **页面刷新中断生成**：任务报「页面刷新后生成已中断，请重新生成」——多数时候服务端已完成或正在跑。**重新提交前先查节点 bytes**：`canvas_get_state` 查 image 节点 `.metadata.images[].bytes` 或 video 节点 `.metadata.bytes`，`bytes > 0` 就直接收片，不要重跑（曾误删过两条已成功的视频）。
 4. **视频轮询与拉取**：画布前端轮询/拉取超时问题已解决，生成完成后节点会自动同步为 `status: success` 并写入 `bytes`、`durationMs` 等字段；判定收片仍以 `bytes > 0` 为准。
 5. **succeeded / 失败误报**：网关已受理但画布标失败、或前端标成功但字节为 0 的情况仍需防备。判定只看 `bytes > 0` / 网关日志。
 6. **视频挂首帧三步校验**：只 `connect_nodes` 不计入 references。`canvas_generate_video` 提交时 `referenceNodeIds` 必须图片在前、文本在后，且 `prompt` 以 `@[node:<图片ID>]` 开头；提交后必须用 `canvas_get_state` 校验 video 节点的 `metadata.references` 包含 `image:<storageKey>`，并确认任务 prompt 出现 `图片1`（见 `references/h3-video.md`）。
 7. **返回体超大**：`canvas_get_state` / `apply_ops` 常超 100KB，客户端会自动落盘到工具结果目录（具体路径由宿主客户端决定，可在 `config.tools.tool_results_dir` 记录），用 `jq` / Python 按需查询，不要整读。
+8. **并行提交防 `idle` 碰撞**：同毫秒并行发 ≥3 条 `canvas_generate_video` 或 ≥6 条 `canvas_generate_image` 时，偶发 1–2 个配置节点停在 `idle` 未建输出节点；建议视频 2+1 错峰、生图每批 ≤4，并随即查状态对 `idle` 节点补触 `canvas_run_generation`。
+9. **`qwen-image-2.1` 单参考优先**：多参考改图时，单参考（1-ref）通常 20–35s 稳定出图；双参考偶发上游长时间 `loading` 卡死（>4 分钟无字节），此时及时改为「锁定主结构单参考 + 精准文字描述」即可秒过。
+10. **网页断连先抢救本地 IndexedDB**：若 `canvas_get_state` 突然报「当前没有已连接网页」，切勿急于重跑已提交任务——先扫描浏览器 IndexedDB blob 目录中最近写入的大文件，用 `ffprobe` + 首帧拼图认领断连前已落盘的视频/图片，再让用户重连补跑剩余镜头。
 
 ## 收片（跨平台浏览器 IndexedDB blob）
 
