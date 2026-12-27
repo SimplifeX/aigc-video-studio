@@ -106,6 +106,30 @@ def check_canvas_state(state_path: str):
         return "FAIL", f"解析失败：{exc}"
 
 
+def _count_blob_files_scandir(root_dir: str, cutoff: float) -> tuple:
+    """使用 os.scandir 递归统计 blob 文件总数与近 60 分钟更新数（复用 dirent stat，减少系统调用）。"""
+    total = 0
+    recent = 0
+    stack = [root_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += 1
+                            if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                                recent += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total, recent
+
+
 def check_blob_dir(explicit: str, origin: str, config: dict, state_path: str):
     """探测 IndexedDB blob 目录并统计文件数。"""
     inferred_origin = origin
@@ -118,22 +142,12 @@ def check_blob_dir(explicit: str, origin: str, config: dict, state_path: str):
     blob_dir = collect_blobs.resolve_blob_dir(explicit, inferred_origin, config)
     if not blob_dir or not os.path.isdir(blob_dir):
         return "FAIL", f"未找到 IndexedDB blob 目录（origin={inferred_origin or '未指定'}）"
-    total = 0
-    recent = 0
-    cutoff = time.time() - 3600
-    for dirpath, _dirs, files in os.walk(blob_dir):
-        for name in files:
-            total += 1
-            try:
-                if os.path.getmtime(os.path.join(dirpath, name)) >= cutoff:
-                    recent += 1
-            except OSError:
-                pass
+    total, recent = _count_blob_files_scandir(blob_dir, time.time() - 3600)
     return "OK", f"{blob_dir}（共 {total} 项，近 60min {recent} 项）"
 
 
 def check_ffmpeg():
-    """检查 ffmpeg / ffprobe 与核心滤镜可用性，并判定字幕渲染路线。"""
+    """检查 ffmpeg / ffprobe、核心滤镜与硬件 H.264 编码器可用性，并判定字幕与编码路线。"""
     ffmpeg_bin = shutil.which("ffmpeg")
     ffprobe_bin = shutil.which("ffprobe")
     if not ffmpeg_bin or not ffprobe_bin:
@@ -149,7 +163,19 @@ def check_ffmpeg():
     has_libass = " subtitles " in filters_out
     has_drawtext = " drawtext " in filters_out
     sub_route = "可用 libass（subtitles= 滤镜优先）" if has_libass else "无 libass → 降级 PIL 透明 PNG overlay"
-    return "OK", f"核心滤镜齐全；libass={'有' if has_libass else '无'}，drawtext={'有' if has_drawtext else '无'} → {sub_route}"
+
+    enc_proc = sp.run([ffmpeg_bin, "-hide_banner", "-encoders"], capture_output=True, text=True)
+    enc_out = enc_proc.stdout if enc_proc.returncode == 0 else ""
+    hw_candidates = ("h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_vaapi")
+    hw_found = [c for c in hw_candidates if f" {c} " in enc_out]
+    enc_route = f"硬编优先：{','.join(hw_found)}" if hw_found else "仅软编 libx264"
+    cpus = os.cpu_count() or 4
+    rec_workers = min(4, max(1, cpus // 2))
+    return (
+        "OK",
+        f"核心滤镜齐全；libass={'有' if has_libass else '无'}，drawtext={'有' if has_drawtext else '无'} → {sub_route}；"
+        f"{enc_route}（建议并行装配 workers={rec_workers}）",
+    )
 
 
 def check_python_deps():
