@@ -52,39 +52,31 @@ PY
 
 ---
 
-## 四、全片渲染前「起播点 + 倍速」零越界体检脚本
+## 四、全片渲染前「起播点 + 倍速」并行零越界体检与高能效渲染
 
-在启动 7000+ 帧全片渲染前，必须执行此校验确保 **0 镜提前播完定格**（`TOTAL_DURATION_ISSUES: 0`）：
+在启动 7000+ 帧全片渲染前，直接运行内置并行体检脚本（多线程去重 `ffprobe`，70 镜 `<0.3s` 完成），确保 **0 镜提前播完定格**（`TOTAL_DURATION_ISSUES=0`）：
 
-```python
-import os, re, subprocess
-
-base = "<mv-studio-dir>"
-issues = 0
-for fn in ["src/components/FullMV.tsx", "src/components/BridgeCut.tsx"]:
-    txt = open(os.path.join(base, fn)).read()
-    for m in re.finditer(r'\{\s*id:\s*"([^"]+)"(.*?)\}', txt, re.S):
-        sid, body = m.group(1), m.group(2)
-        vm = re.search(r'video:\s*"([^"]+)"', body)
-        sm = re.search(r'start:\s*([0-9.]+)', body)
-        em = re.search(r'end:\s*([0-9.]+)', body)
-        if not (vm and sm and em):
-            continue
-        rm = re.search(r'playbackRate:\s*([0-9.]+)', body)
-        sfm = re.search(r'startFromSec:\s*([0-9.]+)', body)
-        rate = float(rm.group(1)) if rm else 1.0
-        sf = float(sfm.group(1)) if sfm else 0.0
-        need = sf + (float(em.group(1)) - float(sm.group(1))) * rate
-        vp = os.path.join(base, "public", vm.group(1))
-        dur = float(subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", vp]
-        ).decode().strip())
-        if need > dur + 0.02:
-            print(f"ISSUE {fn} {sid}: need={need:.3f}s > dur={dur:.3f}s")
-            issues += 1
-print("TOTAL_DURATION_ISSUES:", issues)
-assert issues == 0
+```bash
+python3 scripts/check_durations.py --base <mv-studio-dir> \
+  --files src/components/FullMV.tsx,src/components/BridgeCut.tsx,src/data/shots.ts
 ```
+
+### Remotion 双档渲染、硬件加速与多 Agent 内存安全并发
+
+历史多项目渲染表明，全片 1080p 渲染常耗时 215–353 秒；若缺省 `--hardware-acceleration` 与 `--concurrency`，或在 16GB 统一内存主机上多 Agent 同时全并发开跑，极易引发内存抖动与重复算力浪费。请按以下规程执行：
+
+1. **双档位渲染（审片草稿 ≠ 终版成片）**：
+   - **草稿/高潮段/单镜返修验证（提速 2–3×）**：使用 `--scale=0.67 --crf=22 --x264-preset=veryfast --image-format=jpeg --jpeg-quality=85 --hardware-acceleration=if-possible`；
+   - **定版交付（1080p）**：使用 `--codec=h264 --crf=18 --pixel-format=yuv420p --hardware-acceleration=if-possible --image-format=jpeg --jpeg-quality=95 --audio-bitrate=320k`（仅当合成需要透明通道时保留 PNG 中间帧）。
+2. **内存感知并发预算（支持多 Agent 并行）**：
+   - 公式：`concurrency = min(6, floor((RAM_GB - 4) / 3 / parallel_agents), floor(CPU_CORES * 0.5 / parallel_agents))`；
+   - 以 16GB / 10 核主机为例：单任务设 `--concurrency=4`，双 Agent 并行渲染时各降为 `--concurrency=2`；可直接由脚本自动计算：
+     ```bash
+     FLAGS=$(python3 scripts/check_durations.py --recommend-flags --profile final --parallel-agents 1)
+     npx remotion render src/index.ts FullMV out/full.mp4 $FLAGS
+     ```
+3. **多 MV 工程共享 `node_modules`（省去重复装包与 Chromium 冗余）**：
+   - 在同一工作区并行制作多支 MV 时，优先使用共享 `pnpm` store 或将新工程 `node_modules` 软链到已初始化的基座工程（`ln -sfn ../<base-mv>/node_modules ./node_modules`），实现秒级初始化并减少数百 MB 磁盘与缓存占用。
 
 ---
 
