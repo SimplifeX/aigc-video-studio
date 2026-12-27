@@ -13,6 +13,7 @@
   - 默认不限时间窗（--minutes 0）；开启时间窗且存在漏收时自动二次扫描提示窗外可找回数量
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
@@ -120,26 +121,76 @@ def sanitize(name: str) -> str:
 
 
 def build_size_index(blob_dir: str, minutes: int, min_bytes: int) -> dict:
-    """递归扫描 blob 目录，构建 size -> 按 mtime 降序排列的文件路径列表。"""
+    """使用 os.scandir 递归扫描 blob 目录，构建 size -> 按 mtime 降序排列的文件路径列表。"""
     idx = {}
     now = time.time()
     cutoff = now - minutes * 60 if minutes and minutes > 0 else None
-    for dirpath, _dirs, files in os.walk(blob_dir):
-        for name in files:
-            p = os.path.join(dirpath, name)
-            try:
-                st = os.stat(p)
-            except OSError:
-                continue
-            if cutoff is not None and st.st_mtime < cutoff:
-                continue
-            if min_bytes and st.st_size < min_bytes:
-                continue
-            idx.setdefault(st.st_size, []).append((st.st_mtime, p))
+    stack = [blob_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if cutoff is not None and st.st_mtime < cutoff:
+                        continue
+                    if min_bytes and st.st_size < min_bytes:
+                        continue
+                    idx.setdefault(st.st_size, []).append((st.st_mtime, entry.path))
+        except OSError:
+            continue
     return {
         size: [p for _mtime, p in sorted(items, key=lambda x: x[0], reverse=True)]
         for size, items in idx.items()
     }
+
+
+def _same_file_fast(src: str, dst: str, expected_bytes: int) -> bool:
+    """快速判断目标文件是否已存在且与源文件大小/头尾字节一致（避免重复大文件拷贝）。"""
+    try:
+        st_dst = os.stat(dst)
+        if st_dst.st_size != expected_bytes:
+            return False
+        st_src = os.stat(src)
+        if st_src.st_ino == st_dst.st_ino and st_src.st_dev == st_dst.st_dev:
+            return True
+        with open(src, "rb") as fs, open(dst, "rb") as fd:
+            if fs.read(64) != fd.read(64):
+                return False
+            if expected_bytes > 64:
+                fs.seek(max(0, expected_bytes - 64))
+                fd.seek(max(0, expected_bytes - 64))
+                if fs.read(64) != fd.read(64):
+                    return False
+        return True
+    except OSError:
+        return False
+
+
+def transfer_blob(src: str, dst: str, expected_bytes: int, link_mode: str = "copy", force: bool = False) -> str:
+    """将单个 blob 同步到目标路径，返回 'skipped' | 'linked' | 'copied'。"""
+    if not force and _same_file_fast(src, dst, expected_bytes):
+        return "skipped"
+    if link_mode in ("hardlink", "auto"):
+        try:
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.link(src, dst)
+            return "linked"
+        except OSError:
+            if link_mode == "hardlink":
+                # 跨盘符或文件系统不支持硬链接时降级复制，避免中断收片
+                pass
+    shutil.copy2(src, dst)
+    return "copied"
 
 
 def sniff_type(path: str) -> str:
@@ -231,6 +282,14 @@ def main():
     ap.add_argument("--kind", default="all", choices=["image", "video", "all"], help="收集类型")
     ap.add_argument("--minutes", type=int, default=0, help="只收最近 N 分钟的 blob（0 表示不限时间窗）")
     ap.add_argument("--min-bytes", type=int, default=0, help="忽略小于该字节数的 blob（默认 0 不过滤）")
+    ap.add_argument(
+        "--link-mode",
+        default="copy",
+        choices=["copy", "hardlink", "auto"],
+        help="同步方式：copy（默认复制）/ hardlink 或 auto（同盘零拷贝硬链接，跨盘自动回退复制）",
+    )
+    ap.add_argument("--force", action="store_true", help="强制覆盖已存在的同尺寸文件（默认跳过未变更文件实现增量同步）")
+    ap.add_argument("--workers", type=int, default=0, help="并行同步线程数（默认自动，最多 8）")
     args = ap.parse_args()
 
     with open(args.state, "r", encoding="utf-8") as fh:
@@ -250,6 +309,7 @@ def main():
     items = collect_items(state, args.kind)
 
     manifest = []
+    transfers = []
     unmatched = []
     skipped_small = []
     seen_names = {}
@@ -277,7 +337,7 @@ def main():
         default_ext = ".mp4" if item["kind"] == "video" else ".png"
         ext = sniff_type(src) or default_ext
         dst = unique_dest(args.out, item["safe_title"], ext, seen_names)
-        shutil.copy2(src, dst)
+        transfers.append((src, dst, b))
         manifest.append({
             "node": item["node"],
             "title": item["title"],
@@ -287,12 +347,30 @@ def main():
             "kind": item["kind"],
         })
 
+    counts = {"copied": 0, "linked": 0, "skipped": 0}
+    if transfers:
+        n_workers = args.workers if args.workers > 0 else min(8, max(1, os.cpu_count() or 4), len(transfers))
+        if n_workers <= 1 or len(transfers) == 1:
+            for src, dst, b in transfers:
+                counts[transfer_blob(src, dst, b, link_mode=args.link_mode, force=args.force)] += 1
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                futs = [
+                    ex.submit(transfer_blob, src, dst, b, args.link_mode, args.force)
+                    for src, dst, b in transfers
+                ]
+                for fut in futs:
+                    counts[fut.result()] += 1
+
     manifest_path = os.path.join(args.out, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2)
 
     print(f"blob 目录: {blob_dir}")
-    print(f"收 {len(manifest)} 项 -> {args.out}（manifest.json 记录节点映射）")
+    print(
+        f"收 {len(manifest)} 项 -> {args.out}"
+        f"（复制 {counts['copied']} / 硬链 {counts['linked']} / 跳过 {counts['skipped']}；manifest.json 记录节点映射）"
+    )
 
     if skipped_small:
         print(
