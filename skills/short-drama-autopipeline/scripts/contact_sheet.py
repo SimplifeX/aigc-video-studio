@@ -11,6 +11,7 @@
   - 根据输出文件扩展名决定是否传入 quality 参数（JPEG/WEBP 生效，PNG 不传无效参数）
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import os
 import sys
@@ -59,6 +60,20 @@ def fit_label(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> str
     return (out or text[:1]) + ellipsis
 
 
+def load_tile(path: str, cell_w: int):
+    """解码并缩放到单格尺寸；对 JPEG 启用 DCT draft 降采样以大幅降低峰值内存与 CPU，并及时关闭句柄。"""
+    with Image.open(path) as im:
+        if im.format == "JPEG":
+            try:
+                im.draft("RGB", (cell_w * 2, cell_w * 2))
+            except Exception:
+                pass
+        rgb = im.convert("RGB")
+        h = max(1, int(cell_w * rgb.height / rgb.width))
+        tile = rgb.resize((cell_w, h), Image.Resampling.LANCZOS)
+        return tile, cell_w, h
+
+
 def main():
     ap = argparse.ArgumentParser(description="拼接分镜验收联系表")
     ap.add_argument("--dir", help="图片目录")
@@ -71,6 +86,7 @@ def main():
     ap.add_argument("--font-size", type=int, default=14, help="标签字号（像素）")
     ap.add_argument("--out", required=True, help="输出图片路径")
     ap.add_argument("--quality", type=int, default=85, help="JPEG/WEBP 压缩质量（PNG 忽略）")
+    ap.add_argument("--workers", type=int, default=0, help="并发解码/缩放线程数（默认自动，最多 8）")
     args = ap.parse_args()
 
     if args.cols < 1:
@@ -105,13 +121,14 @@ def main():
             file=sys.stderr,
         )
 
-    cells = []
-    for f, lab in zip(files, labels):
-        im = Image.open(f).convert("RGB")
-        w = args.cell_w
-        h = max(1, int(args.cell_w * im.height / im.width))
-        cells.append((im.resize((w, h), Image.Resampling.LANCZOS), lab, w, h))
+    n_workers = args.workers if args.workers > 0 else min(8, max(1, os.cpu_count() or 4), len(files))
+    if n_workers <= 1 or len(files) == 1:
+        decoded = [load_tile(f, args.cell_w) for f in files]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            decoded = list(ex.map(lambda p: load_tile(p, args.cell_w), files))
 
+    cells = [(tile, lab, w, h) for (tile, w, h), lab in zip(decoded, labels)]
     ch = max(c[3] for c in cells)
     rows = (len(cells) + args.cols - 1) // args.cols
     sheet = Image.new("RGB", (args.cell_w * args.cols, ch * rows), "black")
@@ -123,6 +140,7 @@ def main():
         r, c = divmod(i, args.cols)
         x0, y0 = c * w, r * ch
         sheet.paste(im, (x0, y0))
+        im.close()
         fitted = fit_label(draw, lab, font, max_width=max(20, w - pad_x * 2))
         bbox = draw.textbbox((0, 0), fitted, font=font)
         tw = int(bbox[2] - bbox[0])
