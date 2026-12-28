@@ -9,13 +9,26 @@ faster_whisper 词级打轴 + 歌词校验
   ↓
 p5.js（WEBGL / Canvas 2D）确定性渲染函数 drawFrame(frameIdx, fps)
   ↓
-Node.js 启动 4 个无头 Edge/Chrome 并发进程（puppeteer-core）分片逐帧截原始帧
+Node.js 启动内存感知并发的无头 Edge/Chrome（puppeteer-core + CDP Page.captureScreenshot）分片逐帧截帧
   ↓
-rawvideo 管道直喂 FFmpeg（零落盘数千张 PNG）→ 拼段封装 48kHz 高音质原曲 MP4
+image2pipe 管道直喂硬件编码 FFmpeg（macOS h264_videotoolbox / 软编限线程）→ -c copy 秒拼并封装 48kHz 原曲 MP4
 ```
 
-- **实测性能**：4 进程并发渲染 `1920×1080 @ 30fps`，71–77 秒（2130–2310 帧）仅需 **85–104 秒**全量出片，改局部动画秒级重渲。
-- **确定性要求**：所有粒子、飘雪、气泡、云朵、翻页进度必须由确定性函数 `f(t)` 或固定随机种子驱动（禁止用 `Math.random()` 依赖前帧状态），才能支持多进程分片并行且帧间完全无缝。
+- **标准参考渲染器**：直接复用内置 `scripts/render_p5_parallel.mjs`（或在项目内按其模式定制），避免 4 路 Chrome 与 4 路全核 `libx264` 软编互相抢核：
+  ```bash
+  # 全量硬编渲染（固定 --chunks 4 与并发 --workers 解耦，按内存/并行 Agent 数核算 workers）
+  node scripts/render_p5_parallel.mjs --root <project-dir> --audio assets/clip.m4a \
+    --out out/final.mp4 --fps 30 --frames 2160 --chunks 4 --parallel-agents 1
+
+  # 局部微调仅重渲受影响分片（即使变更 --workers，也会通过 chunk_XX.meta.json 校验帧区间与参数后再 -c copy 秒拼）
+  node scripts/render_p5_parallel.mjs --root <project-dir> --audio assets/clip.m4a \
+    --out out/final.mp4 --fps 30 --frames 2160 --chunks 4 --workers 2 --only-chunks 2
+  ```
+- **核心资源护栏**：
+  1. **分片边界与并发数解耦 + Sidecar 校验 + 音画帧数保护**：`--chunks`（默认 4）独立于 `--workers`，每片写入 `chunk_XX.meta.json`（帧区间、帧率、分辨率、编码器、GOP、timescale），复用旧片前强制一致；默认 `--audio-sync pad`（短音频自动补尾静音保留全部渲染帧并在发布前校验输出帧数，可选 `error` 报错或显式 `shortest` 截断）；默认保留浏览器沙箱；
+  2. **硬件编码实测探活 + 软编封顶 `-threads`**：macOS 实测探活后自动选用 `h264_videotoolbox`（初始化失败则整批回退 `libx264` 并按 `floor(CPU / workers)` 封顶 `-threads`）；
+  3. **内存安全并发与草稿缩放**：16GB 主机单任务上限 4 workers，多 Agent 并行时传 `--parallel-agents 2` 自动降为 2 workers；验证节奏/翻页时可传 `--scale 0.5` 秒出 540p 样片；
+  4. **确定性 + 无僵尸 Chrome 退出**：所有粒子、飘雪、气泡、翻页进度必须由确定性函数 `f(frameIdx)` 或固定随机种子驱动（禁止用 `Math.random()` 依赖前帧状态），且渲染脚本必须在 `finally` 与 `SIGINT`/`SIGTERM` 中强制 `browser.close()` 防止异常中断留下常驻内存的 headless Chrome。
 
 ## 二、美学灵魂：按歌曲气质定制书桌舞台（绝不套模板）
 
