@@ -25,7 +25,7 @@ image2pipe 管道直喂硬件编码 FFmpeg（macOS h264_videotoolbox / 软编限
     --out out/final.mp4 --fps 30 --frames 2160 --chunks 4 --workers 2 --only-chunks 2
   ```
 - **核心资源护栏**：
-  1. **分片边界与并发数解耦 + Sidecar 校验**：`--chunks`（默认 4）独立于 `--workers`，每片写入 `chunk_XX.meta.json`（帧区间、帧率、分辨率、编码器、GOP、timescale），复用旧片前强制一致；越界 `--only-chunks` 与缺失的显式 `--audio` 直接报错不静默产出残片；
+  1. **分片边界与并发数解耦 + Sidecar 校验 + 音画帧数保护**：`--chunks`（默认 4）独立于 `--workers`，每片写入 `chunk_XX.meta.json`（帧区间、帧率、分辨率、编码器、GOP、timescale），复用旧片前强制一致；默认 `--audio-sync pad`（短音频自动补尾静音保留全部渲染帧并在发布前校验输出帧数，可选 `error` 报错或显式 `shortest` 截断）；默认保留浏览器沙箱；
   2. **硬件编码实测探活 + 软编封顶 `-threads`**：macOS 实测探活后自动选用 `h264_videotoolbox`（初始化失败则整批回退 `libx264` 并按 `floor(CPU / workers)` 封顶 `-threads`）；
   3. **内存安全并发与草稿缩放**：16GB 主机单任务上限 4 workers，多 Agent 并行时传 `--parallel-agents 2` 自动降为 2 workers；验证节奏/翻页时可传 `--scale 0.5` 秒出 540p 样片；
   4. **确定性 + 无僵尸 Chrome 退出**：所有粒子、飘雪、气泡、翻页进度必须由确定性函数 `f(frameIdx)` 或固定随机种子驱动（禁止用 `Math.random()` 依赖前帧状态），且渲染脚本必须在 `finally` 与 `SIGINT`/`SIGTERM` 中强制 `browser.close()` 防止异常中断留下常驻内存的 headless Chrome。

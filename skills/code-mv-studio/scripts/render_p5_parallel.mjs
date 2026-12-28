@@ -51,6 +51,8 @@ function parseArgs(argv) {
     onlyChunks: '',
     parallelAgents: 1,
     encoder: 'auto',
+    audioSync: 'pad', // pad（默认补静音保留完整帧数）| error（短音频报错）| shortest（显式按短轨截断）
+    noSandbox: false, // 默认保留浏览器沙箱，仅在 root 容器等受限环境显式传 --no-sandbox
     quality: 92,
     crf: 18,
     hwBitrate: '12M',
@@ -75,14 +77,19 @@ function parseArgs(argv) {
     else if (k === '--only-chunks') opts.onlyChunks = next();
     else if (k === '--parallel-agents') opts.parallelAgents = Math.max(1, Number(next()) || 1);
     else if (k === '--encoder') opts.encoder = next();
+    else if (k === '--audio-sync') opts.audioSync = next();
+    else if (k === '--no-sandbox') opts.noSandbox = true;
     else if (k === '--quality') opts.quality = Number(next());
     else if (k === '--crf') opts.crf = Number(next());
     else if (k === '--hw-bitrate') opts.hwBitrate = next();
     else if (k === '--dry-run') opts.dryRun = true;
     else if (k === '-h' || k === '--help') {
-      console.log('Usage: node render_p5_parallel.mjs --root <dir> --frames <N> [--fps 30] [--chunks 4] [--only-chunks 0,1] [--dry-run]');
+      console.log('Usage: node render_p5_parallel.mjs --root <dir> --frames <N> [--fps 30] [--chunks 4] [--audio-sync pad|error|shortest] [--dry-run]');
       process.exit(0);
     }
+  }
+  if (!['pad', 'error', 'shortest'].includes(opts.audioSync)) {
+    throw new Error(`无效 --audio-sync 参数: ${opts.audioSync}（仅支持 pad | error | shortest）`);
   }
   return opts;
 }
@@ -307,6 +314,31 @@ function startStaticServer(root, entry) {
   });
 }
 
+function probeAudioDuration(audioPath) {
+  const out = execFileSync(
+    'ffprobe',
+    ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', audioPath],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ).trim();
+  const dur = Number(out);
+  if (!Number.isFinite(dur) || dur <= 0) {
+    throw new Error(`无法读取音频时长: ${audioPath}`);
+  }
+  return dur;
+}
+
+function probeVideoFrames(videoPath) {
+  const out = execFileSync(
+    'ffprobe',
+    [
+      '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+      '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', videoPath,
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ).trim();
+  return Number(out);
+}
+
 function runCmd(cmd, args) {
   return new Promise((resolve, reject) => {
     const proc = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -398,6 +430,22 @@ async function main() {
     timescale,
   };
 
+  const targetDurSec = opts.frames / opts.fps;
+  if (audioPath && opts.audioSync === 'error') {
+    const aDur = probeAudioDuration(audioPath);
+    if (aDur < targetDurSec - 0.05) {
+      throw new Error(
+        `音频时长 (${aDur.toFixed(3)}s) 短于目标视频时长 (${targetDurSec.toFixed(3)}s = ${opts.frames}帧 @ ${opts.fps}fps)。` +
+        '请改用 --audio-sync pad（尾部补静音保留完整画面）或 --audio-sync shortest（显式按短轨截断）。',
+      );
+    }
+  }
+
+  const browserArgs = ['--disable-dev-shm-usage', `--window-size=${viewW},${viewH}`];
+  if (opts.noSandbox) {
+    browserArgs.unshift('--no-sandbox', '--disable-setuid-sandbox');
+  }
+
   const summary = {
     encoder: codec,
     workers,
@@ -409,6 +457,9 @@ async function main() {
     fps: opts.fps,
     totalFrames: opts.frames,
     audio: audioPath || null,
+    audioSync: opts.audioSync,
+    sandboxEnabled: !opts.noSandbox,
+    browserArgs,
     chunks: plan,
   };
 
@@ -436,7 +487,7 @@ async function main() {
   const browser = await puppeteer.launch({
     executablePath: findBrowser(),
     headless: 'new',
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', `--window-size=${viewW},${viewH}`],
+    args: browserArgs,
     defaultViewport: { width: viewW, height: viewH, deviceScaleFactor: 1 },
   });
 
@@ -479,14 +530,37 @@ async function main() {
     const tmpOut = `${outPath}.tmp.${process.pid}.mp4`;
     const mergeArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listPath];
     if (audioPath) {
-      mergeArgs.push('-i', audioPath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '320k', '-ar', '48000', '-shortest');
+      if (opts.audioSync === 'shortest') {
+        mergeArgs.push('-i', audioPath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '320k', '-ar', '48000', '-shortest');
+      } else {
+        // pad / error 均以完整视频帧数为准：音频不足补尾静音并精确截齐到视频总时长，绝不截掉画面帧
+        mergeArgs.push(
+          '-i', audioPath,
+          '-map', '0:v:0', '-map', '1:a:0',
+          '-c:v', 'copy',
+          '-af', 'apad',
+          '-c:a', 'aac', '-b:a', '320k', '-ar', '48000',
+          '-t', targetDurSec.toFixed(6),
+        );
+      }
     } else {
       mergeArgs.push('-c:v', 'copy');
     }
     mergeArgs.push('-movflags', '+faststart', tmpOut);
-    await runCmd('ffmpeg', mergeArgs);
-    fs.renameSync(tmpOut, outPath);
-    console.log(`Rendered -> ${outPath} (${codec}, workers=${workers}, chunks=${plan.length}, rerendered=${toRender.length}/${plan.length})`);
+    try {
+      await runCmd('ffmpeg', mergeArgs);
+      const actualFrames = probeVideoFrames(tmpOut);
+      if (opts.audioSync !== 'shortest' && actualFrames !== opts.frames) {
+        throw new Error(`发布前帧数校验失败：期望 ${opts.frames} 帧，实际输出 ${actualFrames} 帧`);
+      }
+      fs.renameSync(tmpOut, outPath);
+      console.log(
+        `Rendered -> ${outPath} (${codec}, frames=${actualFrames}/${opts.frames}, audioSync=${opts.audioSync}, workers=${workers}, chunks=${plan.length}, rerendered=${toRender.length}/${plan.length})`,
+      );
+    } catch (err) {
+      if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+      throw err;
+    }
   } finally {
     await cleanup();
   }

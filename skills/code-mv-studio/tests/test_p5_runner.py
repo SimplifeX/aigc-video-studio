@@ -45,6 +45,10 @@ class TestP5ParallelRunner(unittest.TestCase):
             [(c["startFrame"], c["endFrame"]) for c in d2["chunks"]],
         )
         self.assertEqual([c["render"] for c in d2["chunks"]], [False, True, False, False])
+        # 默认必须保留浏览器沙箱与 audioSync=pad
+        self.assertTrue(d4["sandboxEnabled"])
+        self.assertNotIn("--no-sandbox", d4["browserArgs"])
+        self.assertEqual(d4["audioSync"], "pad")
 
         # 越界 --only-chunks 必须报错退出
         bad_range = sp.run(
