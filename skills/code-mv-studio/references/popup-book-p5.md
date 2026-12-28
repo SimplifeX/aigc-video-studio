@@ -16,18 +16,19 @@ image2pipe 管道直喂硬件编码 FFmpeg（macOS h264_videotoolbox / 软编限
 
 - **标准参考渲染器**：直接复用内置 `scripts/render_p5_parallel.mjs`（或在项目内按其模式定制），避免 4 路 Chrome 与 4 路全核 `libx264` 软编互相抢核：
   ```bash
-  # 全量硬编渲染（自动按内存/核数与并行 Agent 数核算 workers）
+  # 全量硬编渲染（固定 --chunks 4 与并发 --workers 解耦，按内存/并行 Agent 数核算 workers）
   node scripts/render_p5_parallel.mjs --root <project-dir> --audio assets/clip.m4a \
-    --out out/final.mp4 --fps 30 --frames 2160 --parallel-agents 1
+    --out out/final.mp4 --fps 30 --frames 2160 --chunks 4 --parallel-agents 1
 
-  # 局部微调仅重渲受影响分片 + -c copy 无损秒拼（省 75% 算力）
+  # 局部微调仅重渲受影响分片（即使变更 --workers，也会通过 chunk_XX.meta.json 校验帧区间与参数后再 -c copy 秒拼）
   node scripts/render_p5_parallel.mjs --root <project-dir> --audio assets/clip.m4a \
-    --out out/final.mp4 --fps 30 --frames 2160 --only-chunks 2
+    --out out/final.mp4 --fps 30 --frames 2160 --chunks 4 --workers 2 --only-chunks 2
   ```
 - **核心资源护栏**：
-  1. **硬件编码优先 + 软编封顶 `-threads`**：macOS 自动选用 `h264_videotoolbox`（省去 4 路 `libx264` 抢占全部 CPU 核），无硬编时按 `floor(CPU / workers)` 封顶 `-threads`；
-  2. **内存安全并发与草稿缩放**：16GB 主机单任务上限 4 workers，多 Agent 并行时传 `--parallel-agents 2` 自动降为 2 workers；验证节奏/翻页时可传 `--scale 0.5` 秒出 540p 样片；
-  3. **确定性 + 无僵尸 Chrome 退出**：所有粒子、飘雪、气泡、翻页进度必须由确定性函数 `f(frameIdx)` 或固定随机种子驱动（禁止用 `Math.random()` 依赖前帧状态），且渲染脚本必须在 `finally` 与 `SIGINT`/`SIGTERM` 中强制 `browser.close()` 防止异常中断留下常驻内存的 headless Chrome。
+  1. **分片边界与并发数解耦 + Sidecar 校验**：`--chunks`（默认 4）独立于 `--workers`，每片写入 `chunk_XX.meta.json`（帧区间、帧率、分辨率、编码器、GOP、timescale），复用旧片前强制一致；越界 `--only-chunks` 与缺失的显式 `--audio` 直接报错不静默产出残片；
+  2. **硬件编码实测探活 + 软编封顶 `-threads`**：macOS 实测探活后自动选用 `h264_videotoolbox`（初始化失败则整批回退 `libx264` 并按 `floor(CPU / workers)` 封顶 `-threads`）；
+  3. **内存安全并发与草稿缩放**：16GB 主机单任务上限 4 workers，多 Agent 并行时传 `--parallel-agents 2` 自动降为 2 workers；验证节奏/翻页时可传 `--scale 0.5` 秒出 540p 样片；
+  4. **确定性 + 无僵尸 Chrome 退出**：所有粒子、飘雪、气泡、翻页进度必须由确定性函数 `f(frameIdx)` 或固定随机种子驱动（禁止用 `Math.random()` 依赖前帧状态），且渲染脚本必须在 `finally` 与 `SIGINT`/`SIGTERM` 中强制 `browser.close()` 防止异常中断留下常驻内存的 headless Chrome。
 
 ## 二、美学灵魂：按歌曲气质定制书桌舞台（绝不套模板）
 

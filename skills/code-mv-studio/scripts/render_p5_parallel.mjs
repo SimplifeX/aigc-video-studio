@@ -2,20 +2,22 @@
 /**
  * 高能效 Puppeteer + p5.js 2.5D 立体绘本并发渲染器（路线 B 标准参考脚本）。
  *
- * 相比历史单脚本的 4 项算力与并行优化：
- *   1. 自动探测硬件 H.264 编码器（macOS VideoToolbox / NVENC / QSV），软编回退按 worker 封顶 -threads，
- *      消除 4 路 Chrome 与 4×N 线程 libx264 争抢同一套 CPU 核心的问题；
- *   2. 按主机内存、CPU 核数与 --parallel-agents 动态核算 worker 数量，支持多 Agent 并行不抖动 swap；
- *   3. 支持 --only-chunks 局部改景增量重渲 + -c copy 无损秒拼，改单幕减少 75% 渲染算力；
- *   4. 使用单次 CDP Page.captureScreenshot + SIGINT/SIGTERM/finally 强制回收 headless Chrome，杜绝残留僵尸进程。
+ * 核心特性与安全护栏：
+ *   1. 分片数（--chunks，默认固定 4）与并发数（--workers）彻底解耦，变更并发数不会移动分片边界；
+ *   2. 每片原子落盘并写入 chunk_XX.meta.json（记录帧区间、帧率、分辨率、编码器、GOP、timescale），
+ *      局部重渲复用旧片前强制校验元数据完全一致，杜绝漏帧/错拼；
+ *   3. 硬件编码 1 帧实测探活（macOS VideoToolbox / NVENC / QSV），初始化失败整批统一回退 libx264（限 -threads）；
+ *   4. 严格校验 --only-chunks 范围与显式 --audio 文件存在性（相对路径优先相对 --root 解析）；
+ *   5. 使用 CDP Page.captureScreenshot + SIGINT/SIGTERM/finally 强制关闭 headless Chrome。
  *
  * 用法:
  *   node render_p5_parallel.mjs --root <project-dir> --audio assets/clip.m4a --out out/final.mp4 \
- *     --fps 30 --frames 2160 [--workers auto] [--parallel-agents 1] [--scale 1.0] \
+ *     --fps 30 --frames 2160 [--chunks 4] [--workers auto] [--parallel-agents 1] [--scale 1.0] \
  *     [--only-chunks 2,3] [--encoder auto|videotoolbox|libx264] [--dry-run]
  */
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -45,7 +47,7 @@ function parseArgs(argv) {
     height: 1080,
     scale: 1.0,
     workers: 'auto',
-    chunks: 0,
+    chunks: 4, // 固定默认分片数，与 workers / parallel-agents 彻底解耦
     onlyChunks: '',
     parallelAgents: 1,
     encoder: 'auto',
@@ -59,9 +61,9 @@ function parseArgs(argv) {
     const next = () => argv[++i];
     if (k === '--root') opts.root = path.resolve(next());
     else if (k === '--entry') opts.entry = next();
-    else if (k === '--energy') opts.energy = path.resolve(next());
-    else if (k === '--audio') opts.audio = path.resolve(next());
-    else if (k === '--out') opts.out = path.resolve(next());
+    else if (k === '--energy') opts.energy = next();
+    else if (k === '--audio') opts.audio = next();
+    else if (k === '--out') opts.out = next();
     else if (k === '--chunk-dir') opts.chunkDir = next();
     else if (k === '--fps') opts.fps = Number(next());
     else if (k === '--frames') opts.frames = Number(next());
@@ -78,24 +80,68 @@ function parseArgs(argv) {
     else if (k === '--hw-bitrate') opts.hwBitrate = next();
     else if (k === '--dry-run') opts.dryRun = true;
     else if (k === '-h' || k === '--help') {
-      console.log('Usage: node render_p5_parallel.mjs --root <dir> --frames <N> [--fps 30] [--only-chunks 0,1] [--dry-run]');
+      console.log('Usage: node render_p5_parallel.mjs --root <dir> --frames <N> [--fps 30] [--chunks 4] [--only-chunks 0,1] [--dry-run]');
       process.exit(0);
     }
   }
   return opts;
 }
 
+function resolveProjectPath(rawPath, root, mustExistLabel = '') {
+  if (!rawPath) return '';
+  if (path.isAbsolute(rawPath)) {
+    if (mustExistLabel && !fs.existsSync(rawPath)) {
+      throw new Error(`指定的${mustExistLabel}不存在: ${rawPath}`);
+    }
+    return rawPath;
+  }
+  const fromRoot = path.resolve(root, rawPath);
+  if (fs.existsSync(fromRoot)) return fromRoot;
+  const fromCwd = path.resolve(process.cwd(), rawPath);
+  if (fs.existsSync(fromCwd)) return fromCwd;
+  if (mustExistLabel) {
+    throw new Error(`指定的${mustExistLabel}不存在（已检查 --root 下 ${fromRoot} 与当前目录 ${fromCwd}）`);
+  }
+  return fromRoot;
+}
+
+function probeEncoderUsable(codec) {
+  try {
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'color=c=black:s=64x64:d=0.05:r=24',
+        '-frames:v', '1',
+        '-c:v', codec, '-pix_fmt', 'yuv420p',
+        '-f', 'null', '-',
+      ],
+      { stdio: ['ignore', 'ignore', 'ignore'] },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function detectEncoder(pref) {
   if (pref && pref !== 'auto') {
-    if (pref === 'videotoolbox') return 'h264_videotoolbox';
-    if (pref === 'nvenc') return 'h264_nvenc';
-    return pref;
+    const mapped = pref === 'videotoolbox' ? 'h264_videotoolbox' : (pref === 'nvenc' ? 'h264_nvenc' : pref);
+    if (mapped !== 'libx264' && !probeEncoderUsable(mapped)) {
+      throw new Error(`显式请求的编码器 ${mapped} 在当前环境不可用或初始化失败`);
+    }
+    return mapped;
   }
   try {
     const out = execFileSync('ffmpeg', ['-hide_banner', '-encoders'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    if (process.platform === 'darwin' && out.includes(' h264_videotoolbox ')) return 'h264_videotoolbox';
-    if (out.includes(' h264_nvenc ')) return 'h264_nvenc';
-    if (out.includes(' h264_qsv ')) return 'h264_qsv';
+    const candidates = [];
+    if (process.platform === 'darwin' && out.includes(' h264_videotoolbox ')) candidates.push('h264_videotoolbox');
+    for (const c of ['h264_nvenc', 'h264_qsv', 'h264_vaapi']) {
+      if (out.includes(` ${c} `) && !candidates.includes(c)) candidates.push(c);
+    }
+    for (const c of candidates) {
+      if (probeEncoderUsable(c)) return c;
+    }
   } catch {
     // ignore and fallback
   }
@@ -108,7 +154,6 @@ function computeWorkers(workersArg, parallelAgents) {
   if (workersArg !== 'auto' && Number(workersArg) > 0) {
     return { workers: Math.floor(Number(workersArg)), cpus, ramGb: Number(ramGb.toFixed(1)) };
   }
-  // 每个 headless Chromium + FFmpeg 管线约 2.5GB 峰值内存，预留 4GB 给系统与宿主
   const ramCap = Math.max(1, Math.floor((Math.max(3, ramGb - 4) / 2.5) / parallelAgents));
   const cpuCap = Math.max(1, Math.floor((cpus * 0.5) / parallelAgents));
   const workers = Math.max(1, Math.min(4, ramCap, cpuCap));
@@ -116,12 +161,31 @@ function computeWorkers(workersArg, parallelAgents) {
 }
 
 function buildChunkPlan(totalFrames, numChunks, onlyChunksStr) {
-  const n = Math.max(1, numChunks);
+  if (!Number.isInteger(numChunks) || numChunks < 1) {
+    throw new Error(`无效 --chunks 参数: ${numChunks}（必须为正整数）`);
+  }
+  const n = Math.min(numChunks, totalFrames);
+  let selected = null;
+  if (onlyChunksStr !== '') {
+    const tokens = onlyChunksStr.split(',').map((s) => s.trim()).filter(Boolean);
+    if (tokens.length === 0) {
+      throw new Error('--only-chunks 不能为空列表');
+    }
+    selected = new Set();
+    for (const tok of tokens) {
+      if (!/^\d+$/.test(tok)) {
+        throw new Error(`无效分片编号 '${tok}'（必须为 0..${n - 1} 的整数）`);
+      }
+      const id = Number(tok);
+      if (id < 0 || id >= n) {
+        throw new Error(`--only-chunks 中的分片编号 ${id} 越界（有效范围 0..${n - 1}，当前 --chunks=${n}）`);
+      }
+      selected.add(id);
+    }
+  }
+
   const base = Math.floor(totalFrames / n);
   const rem = totalFrames % n;
-  const selected = onlyChunksStr
-    ? new Set(onlyChunksStr.split(',').map((s) => Number(s.trim())).filter((v) => !Number.isNaN(v)))
-    : null;
   const plan = [];
   let cursor = 0;
   for (let i = 0; i < n; i++) {
@@ -139,19 +203,58 @@ function buildChunkPlan(totalFrames, numChunks, onlyChunksStr) {
   return plan;
 }
 
-function encoderFlags(codec, threadsPerWorker, opts) {
-  const gop = String(Math.max(15, Math.round(opts.fps)));
+function chunkMetaExpected(chunk, spec) {
+  return {
+    id: chunk.id,
+    startFrame: chunk.startFrame,
+    endFrame: chunk.endFrame,
+    fps: spec.fps,
+    width: spec.width,
+    height: spec.height,
+    encoder: spec.encoder,
+    gop: spec.gop,
+    timescale: spec.timescale,
+  };
+}
+
+function verifyChunkSidecar(chunkPath, metaPath, expected) {
+  if (!fs.existsSync(chunkPath)) {
+    throw new Error(`缺少待复用的分片视频: ${chunkPath}（首次渲染请勿传 --only-chunks）`);
+  }
+  if (!fs.existsSync(metaPath)) {
+    throw new Error(`分片 ${expected.id} 缺少元数据文件 ${metaPath}，无法验证帧区间与编码参数，请重新渲染该分片`);
+  }
+  let actual;
+  try {
+    actual = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  } catch (err) {
+    throw new Error(`分片 ${expected.id} 元数据损坏 (${metaPath}): ${err.message}`);
+  }
+  const diffs = [];
+  for (const k of Object.keys(expected)) {
+    if (actual[k] !== expected[k]) {
+      diffs.push(`${k}: 已有=${actual[k]} vs 当前=${expected[k]}`);
+    }
+  }
+  if (diffs.length > 0) {
+    throw new Error(
+      `拒绝复用分片 ${expected.id}（${chunkPath}），参数不匹配: ${diffs.join('; ')}。请全量重渲或包含该分片。`,
+    );
+  }
+}
+
+function encoderFlags(codec, threadsPerWorker, opts, gop) {
   if (codec === 'h264_videotoolbox') {
-    return ['-c:v', 'h264_videotoolbox', '-b:v', opts.hwBitrate, '-g', gop, '-pix_fmt', 'yuv420p', '-profile:v', 'high'];
+    return ['-c:v', 'h264_videotoolbox', '-b:v', opts.hwBitrate, '-g', String(gop), '-pix_fmt', 'yuv420p', '-profile:v', 'high'];
   }
   if (codec === 'h264_nvenc') {
-    return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', String(opts.crf), '-g', gop, '-pix_fmt', 'yuv420p'];
+    return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', String(opts.crf), '-g', String(gop), '-pix_fmt', 'yuv420p'];
   }
   return [
     '-c:v', 'libx264',
     '-preset', 'fast',
     '-crf', String(opts.crf),
-    '-g', gop,
+    '-g', String(gop),
     '-threads', String(Math.max(1, threadsPerWorker)),
     '-pix_fmt', 'yuv420p',
   ];
@@ -171,6 +274,17 @@ function findBrowser() {
     if (fs.existsSync(p)) return p;
   }
   throw new Error('No Chromium/Edge/Chrome executable found. Set CHROME_PATH or PUPPETEER_EXECUTABLE_PATH.');
+}
+
+async function loadPuppeteer(root) {
+  try {
+    const mod = await import('puppeteer-core');
+    return mod.default || mod;
+  } catch {
+    const req = createRequire(path.join(root, 'package.json'));
+    const mod = req('puppeteer-core');
+    return mod.default || mod;
+  }
 }
 
 function startStaticServer(root, entry) {
@@ -202,9 +316,11 @@ function runCmd(cmd, args) {
   });
 }
 
-async function renderChunk(browser, pageUrl, energy, chunk, chunkPath, codec, threadsPerWorker, opts) {
+async function renderChunk(browser, pageUrl, energy, chunk, chunkPath, metaPath, spec, threadsPerWorker, opts) {
   const page = await browser.newPage();
   const cdp = await page.createCDPSession();
+  const tmpChunkPath = `${chunkPath}.tmp.${process.pid}.mp4`;
+  const tmpMetaPath = `${metaPath}.tmp.${process.pid}.json`;
   try {
     await page.goto(pageUrl, { waitUntil: 'load' });
     await page.waitForFunction(() => window.__READY__ === true, { timeout: 25000 });
@@ -214,10 +330,10 @@ async function renderChunk(browser, pageUrl, energy, chunk, chunkPath, codec, th
 
     const ffArgs = [
       '-y', '-hide_banner', '-loglevel', 'error',
-      '-f', 'image2pipe', '-vcodec', 'mjpeg', '-r', String(opts.fps), '-i', '-',
-      '-video_track_timescale', String(Math.round(opts.fps * 1000)),
-      ...encoderFlags(codec, threadsPerWorker, opts),
-      chunkPath,
+      '-f', 'image2pipe', '-vcodec', 'mjpeg', '-r', String(spec.fps), '-i', '-',
+      '-video_track_timescale', String(spec.timescale),
+      ...encoderFlags(spec.encoder, threadsPerWorker, opts, spec.gop),
+      tmpChunkPath,
     ];
     const ff = spawn('ffmpeg', ffArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
     let ffErr = '';
@@ -236,6 +352,14 @@ async function renderChunk(browser, pageUrl, energy, chunk, chunkPath, codec, th
     }
     ff.stdin.end();
     await ffDone;
+
+    fs.renameSync(tmpChunkPath, chunkPath);
+    fs.writeFileSync(tmpMetaPath, JSON.stringify(chunkMetaExpected(chunk, spec), null, 2) + '\n');
+    fs.renameSync(tmpMetaPath, metaPath);
+  } catch (err) {
+    if (fs.existsSync(tmpChunkPath)) fs.unlinkSync(tmpChunkPath);
+    if (fs.existsSync(tmpMetaPath)) fs.unlinkSync(tmpMetaPath);
+    throw err;
   } finally {
     await cdp.detach().catch(() => {});
     await page.close().catch(() => {});
@@ -244,7 +368,12 @@ async function renderChunk(browser, pageUrl, energy, chunk, chunkPath, codec, th
 
 async function main() {
   const opts = parseArgs(process.argv);
-  const energy = opts.energy && fs.existsSync(opts.energy) ? JSON.parse(fs.readFileSync(opts.energy, 'utf8')) : null;
+  const energyPath = opts.energy ? resolveProjectPath(opts.energy, opts.root, '能量数据文件(--energy)') : '';
+  const audioPath = opts.audio ? resolveProjectPath(opts.audio, opts.root, '音频文件(--audio)') : '';
+  const outPath = path.isAbsolute(opts.out) ? opts.out : path.resolve(opts.root, opts.out);
+  const chunkDir = path.isAbsolute(opts.chunkDir) ? opts.chunkDir : path.resolve(opts.root, opts.chunkDir);
+
+  const energy = energyPath ? JSON.parse(fs.readFileSync(energyPath, 'utf8')) : null;
   if (!opts.frames && energy?.totalFrames) opts.frames = Number(energy.totalFrames);
   if (!opts.fps && energy?.fps) opts.fps = Number(energy.fps);
   if (!opts.frames || opts.frames <= 0) {
@@ -253,21 +382,33 @@ async function main() {
 
   const codec = detectEncoder(opts.encoder);
   const { workers, cpus, ramGb } = computeWorkers(opts.workers, opts.parallelAgents);
-  const numChunks = opts.chunks > 0 ? opts.chunks : workers;
   const threadsPerWorker = Math.max(1, Math.floor(cpus / Math.max(1, workers)));
   const viewW = Math.max(2, Math.round((opts.width * opts.scale) / 2) * 2);
   const viewH = Math.max(2, Math.round((opts.height * opts.scale) / 2) * 2);
-  const plan = buildChunkPlan(opts.frames, numChunks, opts.onlyChunks);
+  const gop = Math.max(15, Math.round(opts.fps));
+  const timescale = Math.round(opts.fps * 1000);
+  const plan = buildChunkPlan(opts.frames, opts.chunks, opts.onlyChunks);
+
+  const spec = {
+    encoder: codec,
+    fps: opts.fps,
+    width: viewW,
+    height: viewH,
+    gop,
+    timescale,
+  };
 
   const summary = {
     encoder: codec,
     workers,
+    chunksCount: plan.length,
     threadsPerWorker,
     hostCpus: cpus,
     hostRamGb: ramGb,
     viewport: `${viewW}x${viewH}`,
     fps: opts.fps,
     totalFrames: opts.frames,
+    audio: audioPath || null,
     chunks: plan,
   };
 
@@ -276,10 +417,20 @@ async function main() {
     return;
   }
 
-  const { default: puppeteer } = await import('puppeteer-core');
-  const chunkDir = path.isAbsolute(opts.chunkDir) ? opts.chunkDir : path.join(opts.root, opts.chunkDir);
+  // 在启动浏览器前先校验所有拟复用的分片元数据，快速失败不浪费渲染算力
+  const reused = plan.filter((c) => !c.render);
+  for (const c of reused) {
+    const tag = String(c.id).padStart(2, '0');
+    verifyChunkSidecar(
+      path.join(chunkDir, `chunk_${tag}.mp4`),
+      path.join(chunkDir, `chunk_${tag}.meta.json`),
+      chunkMetaExpected(c, spec),
+    );
+  }
+
+  const puppeteer = await loadPuppeteer(opts.root);
   fs.mkdirSync(chunkDir, { recursive: true });
-  fs.mkdirSync(path.dirname(opts.out), { recursive: true });
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
 
   const { server, url } = await startStaticServer(opts.root, opts.entry);
   const browser = await puppeteer.launch({
@@ -301,41 +452,47 @@ async function main() {
 
   try {
     const toRender = plan.filter((c) => c.render);
-    // 严格按 workers 上限并发，避免无界开页吃光内存
     const queue = [...toRender];
     const runners = Array.from({ length: Math.min(workers, queue.length) }, async () => {
       while (queue.length > 0) {
         const chunk = queue.shift();
-        const chunkPath = path.join(chunkDir, `chunk_${String(chunk.id).padStart(2, '0')}.mp4`);
-        await renderChunk(browser, url, energy, chunk, chunkPath, codec, threadsPerWorker, opts);
+        const tag = String(chunk.id).padStart(2, '0');
+        const chunkPath = path.join(chunkDir, `chunk_${tag}.mp4`);
+        const metaPath = path.join(chunkDir, `chunk_${tag}.meta.json`);
+        await renderChunk(browser, url, energy, chunk, chunkPath, metaPath, spec, threadsPerWorker, opts);
       }
     });
     await Promise.all(runners);
 
-    const chunkPaths = plan.map((c) => path.join(chunkDir, `chunk_${String(c.id).padStart(2, '0')}.mp4`));
-    for (const cp of chunkPaths) {
-      if (!fs.existsSync(cp)) {
-        throw new Error(`Missing chunk for concat: ${cp} (remove --only-chunks for first full render)`);
-      }
+    const chunkPaths = [];
+    for (const c of plan) {
+      const tag = String(c.id).padStart(2, '0');
+      const cp = path.join(chunkDir, `chunk_${tag}.mp4`);
+      const mp = path.join(chunkDir, `chunk_${tag}.meta.json`);
+      verifyChunkSidecar(cp, mp, chunkMetaExpected(c, spec));
+      chunkPaths.push(cp);
     }
+
     const listPath = path.join(chunkDir, 'concat.txt');
     fs.writeFileSync(listPath, chunkPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n') + '\n');
 
+    const tmpOut = `${outPath}.tmp.${process.pid}.mp4`;
     const mergeArgs = ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listPath];
-    if (opts.audio && fs.existsSync(opts.audio)) {
-      mergeArgs.push('-i', opts.audio, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '320k', '-ar', '48000', '-shortest');
+    if (audioPath) {
+      mergeArgs.push('-i', audioPath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '320k', '-ar', '48000', '-shortest');
     } else {
       mergeArgs.push('-c:v', 'copy');
     }
-    mergeArgs.push('-movflags', '+faststart', opts.out);
+    mergeArgs.push('-movflags', '+faststart', tmpOut);
     await runCmd('ffmpeg', mergeArgs);
-    console.log(`Rendered -> ${opts.out} (${codec}, workers=${workers}, rerendered=${toRender.length}/${plan.length} chunks)`);
+    fs.renameSync(tmpOut, outPath);
+    console.log(`Rendered -> ${outPath} (${codec}, workers=${workers}, chunks=${plan.length}, rerendered=${toRender.length}/${plan.length})`);
   } finally {
     await cleanup();
   }
 }
 
 main().catch((err) => {
-  console.error(err);
+  console.error(err.message || err);
   process.exit(1);
 });
