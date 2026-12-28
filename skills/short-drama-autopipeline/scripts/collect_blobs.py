@@ -13,12 +13,15 @@
   - 默认不限时间窗（--minutes 0）；开启时间窗且存在漏收时自动二次扫描提示窗外可找回数量
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
 import re
 import shutil
+import subprocess as sp
 import sys
+import tempfile
 import time
 from urllib.parse import urlparse
 
@@ -120,26 +123,157 @@ def sanitize(name: str) -> str:
 
 
 def build_size_index(blob_dir: str, minutes: int, min_bytes: int) -> dict:
-    """递归扫描 blob 目录，构建 size -> 按 mtime 降序排列的文件路径列表。"""
+    """使用 os.scandir 递归扫描 blob 目录，构建 size -> 按 mtime 降序排列的文件路径列表。"""
     idx = {}
     now = time.time()
     cutoff = now - minutes * 60 if minutes and minutes > 0 else None
-    for dirpath, _dirs, files in os.walk(blob_dir):
-        for name in files:
-            p = os.path.join(dirpath, name)
-            try:
-                st = os.stat(p)
-            except OSError:
-                continue
-            if cutoff is not None and st.st_mtime < cutoff:
-                continue
-            if min_bytes and st.st_size < min_bytes:
-                continue
-            idx.setdefault(st.st_size, []).append((st.st_mtime, p))
+    stack = [blob_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if cutoff is not None and st.st_mtime < cutoff:
+                        continue
+                    if min_bytes and st.st_size < min_bytes:
+                        continue
+                    idx.setdefault(st.st_size, []).append((st.st_mtime, entry.path))
+        except OSError:
+            continue
     return {
         size: [p for _mtime, p in sorted(items, key=lambda x: x[0], reverse=True)]
         for size, items in idx.items()
     }
+
+
+def _files_equal_full(src: str, dst: str, expected_bytes: int, chunk_size: int = 1024 * 1024) -> bool:
+    """首尾 64 字节快速初筛 + 全量分块字节比对，确认目标文件与源文件完全一致。
+
+    若目标与源文件共享同一 inode（历史遗留硬链接），返回 False 以便通过原子替换断开硬链接，
+    防止外部工具原地编辑目标文件时改写浏览器 IndexedDB 原件。
+    """
+    try:
+        st_dst = os.stat(dst)
+        if st_dst.st_size != expected_bytes:
+            return False
+        st_src = os.stat(src)
+        if st_src.st_size != expected_bytes:
+            return False
+        if st_src.st_ino == st_dst.st_ino and st_src.st_dev == st_dst.st_dev:
+            return False
+        with open(src, "rb") as fs, open(dst, "rb") as fd:
+            # 1. 首尾 64 字节仅作快速初筛
+            if fs.read(64) != fd.read(64):
+                return False
+            if expected_bytes > 64:
+                tail_off = max(0, expected_bytes - 64)
+                fs.seek(tail_off)
+                fd.seek(tail_off)
+                if fs.read(64) != fd.read(64):
+                    return False
+            # 2. 全量分块字节校验，杜绝同大小同首尾但中段不同的误跳过
+            if expected_bytes > 128:
+                fs.seek(64)
+                fd.seek(64)
+                remaining = expected_bytes - 128
+                while remaining > 0:
+                    step = min(chunk_size, remaining)
+                    if fs.read(step) != fd.read(step):
+                        return False
+                    remaining -= step
+        return True
+    except OSError:
+        return False
+
+
+def _atomic_cow_clone(src: str, dst: str, expected_bytes: int) -> bool:
+    """尝试使用写时复制（macOS APFS `cp -c` / Linux `cp --reflink=always`）原子发布到 dst。"""
+    dst_dir = os.path.dirname(os.path.abspath(dst)) or "."
+    base = os.path.basename(dst)
+    fd, tmp_path = tempfile.mkstemp(dir=dst_dir, prefix=f".{base}.", suffix=".cowtmp")
+    os.close(fd)
+    os.unlink(tmp_path)  # cp -c / --reflink 需要目标路径尚不存在
+    try:
+        if sys.platform == "darwin":
+            cmd = ["cp", "-c", src, tmp_path]
+        elif sys.platform.startswith("linux"):
+            cmd = ["cp", "--reflink=always", src, tmp_path]
+        else:
+            return False
+        proc = sp.run(cmd, capture_output=True)
+        if proc.returncode != 0 or not os.path.isfile(tmp_path):
+            return False
+        if os.stat(tmp_path).st_size != expected_bytes:
+            return False
+        os.replace(tmp_path, dst)
+        return True
+    except OSError:
+        return False
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _atomic_copy_verified(src: str, dst: str, expected_bytes: int, copy_fn=None) -> None:
+    """复制到同目录临时文件并校验字节数后再 os.replace 原子替换，失败保留旧目标且绝不改写旧硬链接原件。"""
+    dst_dir = os.path.dirname(os.path.abspath(dst)) or "."
+    base = os.path.basename(dst)
+    fd, tmp_path = tempfile.mkstemp(dir=dst_dir, prefix=f".{base}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        if copy_fn is not None:
+            copy_fn(src, tmp_path)
+        else:
+            with open(src, "rb") as fs, open(tmp_path, "wb") as ft:
+                shutil.copyfileobj(fs, ft, length=1024 * 1024)
+            try:
+                shutil.copystat(src, tmp_path)
+            except OSError:
+                pass
+        actual_size = os.stat(tmp_path).st_size
+        if actual_size != expected_bytes:
+            raise IOError(f"复制字节数校验失败：期望 {expected_bytes}B，实得 {actual_size}B")
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def transfer_blob(
+    src: str,
+    dst: str,
+    expected_bytes: int,
+    link_mode: str = "copy",
+    force: bool = False,
+    copy_fn=None,
+) -> str:
+    """将单个 blob 安全同步到目标路径，返回 'skipped' | 'cloned' | 'copied'。
+
+    永不对浏览器原件创建可写硬链接；覆盖始终经同目录临时文件 + 校验 + os.replace 原子发布。
+    """
+    if not force and _files_equal_full(src, dst, expected_bytes):
+        return "skipped"
+    if link_mode in ("clone", "auto") and copy_fn is None:
+        if _atomic_cow_clone(src, dst, expected_bytes):
+            return "cloned"
+    _atomic_copy_verified(src, dst, expected_bytes, copy_fn=copy_fn)
+    return "copied"
 
 
 def sniff_type(path: str) -> str:
@@ -157,13 +291,32 @@ def sniff_type(path: str) -> str:
     return ""
 
 
-def unique_dest(out_dir: str, title: str, ext: str, seen_names: dict) -> str:
-    """为同名节点生成不冲突的输出路径。"""
-    base = f"{title}{ext}"
-    n = seen_names.get(base, 0)
-    seen_names[base] = n + 1
-    filename = base if n == 0 else f"{title}_{n}{ext}"
-    return os.path.join(out_dir, filename)
+MAX_WORKERS = 8
+
+
+def unique_dest(out_dir: str, title: str, ext: str, reserved_names: set) -> str:
+    """为同名或后缀/大小写碰撞节点预留全局唯一输出路径（忽略大小写判重，兼容 APFS/NTFS）。"""
+    candidate = f"{title}{ext}"
+    n = 1
+    while candidate.lower() in reserved_names:
+        candidate = f"{title}_{n}{ext}"
+        n += 1
+    reserved_names.add(candidate.lower())
+    return os.path.join(out_dir, candidate)
+
+
+def resolve_workers(requested: int, task_count: int) -> int:
+    """解析并行同步线程数：显式传参同样受 MAX_WORKERS(8) 封顶。"""
+    if requested < 0:
+        raise SystemExit(f"错误：--workers 不能为负（当前：{requested}）")
+    if requested == 0:
+        n = min(MAX_WORKERS, max(1, os.cpu_count() or 4))
+    else:
+        n = requested
+        if n > MAX_WORKERS:
+            print(f"提示：--workers={n} 超出上限 {MAX_WORKERS}，已自动封顶为 {MAX_WORKERS}。", file=sys.stderr)
+            n = MAX_WORKERS
+    return max(1, min(n, max(1, task_count)))
 
 
 def collect_items(state: dict, kind: str) -> list:
@@ -231,6 +384,14 @@ def main():
     ap.add_argument("--kind", default="all", choices=["image", "video", "all"], help="收集类型")
     ap.add_argument("--minutes", type=int, default=0, help="只收最近 N 分钟的 blob（0 表示不限时间窗）")
     ap.add_argument("--min-bytes", type=int, default=0, help="忽略小于该字节数的 blob（默认 0 不过滤）")
+    ap.add_argument(
+        "--link-mode",
+        default="copy",
+        choices=["copy", "clone", "auto"],
+        help="同步方式：copy（默认原子复制）/ clone 或 auto（优先写时复制 CoW clone，不共享可变硬链接，失败自动回退原子复制）",
+    )
+    ap.add_argument("--force", action="store_true", help="强制覆盖已存在的同尺寸文件（默认跳过未变更文件实现增量同步）")
+    ap.add_argument("--workers", type=int, default=0, help="并行同步线程数（默认自动，最多 8）")
     args = ap.parse_args()
 
     with open(args.state, "r", encoding="utf-8") as fh:
@@ -250,9 +411,10 @@ def main():
     items = collect_items(state, args.kind)
 
     manifest = []
+    transfers = []
     unmatched = []
     skipped_small = []
-    seen_names = {}
+    reserved_names = set()
     by_key = {}  # 同一 storageKey（如画布扇出副本节点）共享同一份 blob，不重复消费
 
     for item in items:
@@ -276,8 +438,8 @@ def main():
 
         default_ext = ".mp4" if item["kind"] == "video" else ".png"
         ext = sniff_type(src) or default_ext
-        dst = unique_dest(args.out, item["safe_title"], ext, seen_names)
-        shutil.copy2(src, dst)
+        dst = unique_dest(args.out, item["safe_title"], ext, reserved_names)
+        transfers.append((src, dst, b))
         manifest.append({
             "node": item["node"],
             "title": item["title"],
@@ -287,12 +449,30 @@ def main():
             "kind": item["kind"],
         })
 
+    counts = {"copied": 0, "cloned": 0, "skipped": 0}
+    if transfers:
+        n_workers = resolve_workers(args.workers, len(transfers))
+        if n_workers <= 1 or len(transfers) == 1:
+            for src, dst, b in transfers:
+                counts[transfer_blob(src, dst, b, link_mode=args.link_mode, force=args.force)] += 1
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                futs = [
+                    ex.submit(transfer_blob, src, dst, b, args.link_mode, args.force)
+                    for src, dst, b in transfers
+                ]
+                for fut in futs:
+                    counts[fut.result()] += 1
+
     manifest_path = os.path.join(args.out, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2)
 
     print(f"blob 目录: {blob_dir}")
-    print(f"收 {len(manifest)} 项 -> {args.out}（manifest.json 记录节点映射）")
+    print(
+        f"收 {len(manifest)} 项 -> {args.out}"
+        f"（复制 {counts['copied']} / 写时复制 {counts['cloned']} / 跳过 {counts['skipped']}；manifest.json 记录节点映射）"
+    )
 
     if skipped_small:
         print(
