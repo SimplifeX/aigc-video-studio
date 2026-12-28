@@ -291,13 +291,32 @@ def sniff_type(path: str) -> str:
     return ""
 
 
-def unique_dest(out_dir: str, title: str, ext: str, seen_names: dict) -> str:
-    """为同名节点生成不冲突的输出路径。"""
-    base = f"{title}{ext}"
-    n = seen_names.get(base, 0)
-    seen_names[base] = n + 1
-    filename = base if n == 0 else f"{title}_{n}{ext}"
-    return os.path.join(out_dir, filename)
+MAX_WORKERS = 8
+
+
+def unique_dest(out_dir: str, title: str, ext: str, reserved_names: set) -> str:
+    """为同名或后缀/大小写碰撞节点预留全局唯一输出路径（忽略大小写判重，兼容 APFS/NTFS）。"""
+    candidate = f"{title}{ext}"
+    n = 1
+    while candidate.lower() in reserved_names:
+        candidate = f"{title}_{n}{ext}"
+        n += 1
+    reserved_names.add(candidate.lower())
+    return os.path.join(out_dir, candidate)
+
+
+def resolve_workers(requested: int, task_count: int) -> int:
+    """解析并行同步线程数：显式传参同样受 MAX_WORKERS(8) 封顶。"""
+    if requested < 0:
+        raise SystemExit(f"错误：--workers 不能为负（当前：{requested}）")
+    if requested == 0:
+        n = min(MAX_WORKERS, max(1, os.cpu_count() or 4))
+    else:
+        n = requested
+        if n > MAX_WORKERS:
+            print(f"提示：--workers={n} 超出上限 {MAX_WORKERS}，已自动封顶为 {MAX_WORKERS}。", file=sys.stderr)
+            n = MAX_WORKERS
+    return max(1, min(n, max(1, task_count)))
 
 
 def collect_items(state: dict, kind: str) -> list:
@@ -395,7 +414,7 @@ def main():
     transfers = []
     unmatched = []
     skipped_small = []
-    seen_names = {}
+    reserved_names = set()
     by_key = {}  # 同一 storageKey（如画布扇出副本节点）共享同一份 blob，不重复消费
 
     for item in items:
@@ -419,7 +438,7 @@ def main():
 
         default_ext = ".mp4" if item["kind"] == "video" else ".png"
         ext = sniff_type(src) or default_ext
-        dst = unique_dest(args.out, item["safe_title"], ext, seen_names)
+        dst = unique_dest(args.out, item["safe_title"], ext, reserved_names)
         transfers.append((src, dst, b))
         manifest.append({
             "node": item["node"],
@@ -432,7 +451,7 @@ def main():
 
     counts = {"copied": 0, "cloned": 0, "skipped": 0}
     if transfers:
-        n_workers = args.workers if args.workers > 0 else min(8, max(1, os.cpu_count() or 4), len(transfers))
+        n_workers = resolve_workers(args.workers, len(transfers))
         if n_workers <= 1 or len(transfers) == 1:
             for src, dst, b in transfers:
                 counts[transfer_blob(src, dst, b, link_mode=args.link_mode, force=args.force)] += 1

@@ -144,6 +144,51 @@ class TestCollectBlobsPerf(unittest.TestCase):
         with open(src, "rb") as fh:
             self.assertEqual(fh.read(), orig, "修改目标不得影响原件")
 
+    def test_suffix_and_case_collisions_produce_unique_files(self):
+        """回归：S1 / S1 / S1_1 及大小写碰撞 ShotA / shota 在单线程和并行模式下均生成唯一文件且内容一致。"""
+        specs = [
+            ("n1", "S1", b"1", 200),
+            ("n2", "S1", b"2", 201),
+            ("n3", "S1_1", b"3", 202),
+            ("n4", "ShotA", b"4", 203),
+            ("n5", "shota", b"5", 204),
+        ]
+        nodes = []
+        expected_bytes = {}
+        mp4_hdr = b"\x00\x00\x00\x18ftypmp42"
+        for idx, (nid, title, ch, total_sz) in enumerate(specs):
+            content = mp4_hdr + ch * (total_sz - len(mp4_hdr))
+            p = os.path.join(self.blob_dir, "1", "a", f"coll_{idx}")
+            with open(p, "wb") as fh:
+                fh.write(content)
+            expected_bytes[nid] = content
+            nodes.append({
+                "id": nid,
+                "type": "video",
+                "title": title,
+                "metadata": {"storageKey": f"video:k{idx}", "bytes": total_sz},
+            })
+        state = os.path.join(self.tmp, "coll_state.json")
+        with open(state, "w", encoding="utf-8") as fh:
+            json.dump({"nodes": nodes, "connections": []}, fh)
+
+        for workers in ("1", "4", "20"):
+            out = os.path.join(self.tmp, f"out_w{workers}")
+            res = run_collect(["--state", state, "--out", out, "--blob-dir", self.blob_dir, "--workers", workers])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            if workers == "20":
+                self.assertIn("已自动封顶为 8", res.stderr)
+            with open(os.path.join(out, "manifest.json"), encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            self.assertEqual(len(manifest), 5)
+            paths_lower = [os.path.basename(m["file"]).lower() for m in manifest]
+            self.assertEqual(len(set(paths_lower)), 5, f"发现大小写或后缀路径冲突：{paths_lower}")
+            for m in manifest:
+                with open(m["file"], "rb") as fh:
+                    got = fh.read()
+                self.assertEqual(len(got), m["bytes"])
+                self.assertEqual(got, expected_bytes[m["node"]])
+
 
 if __name__ == "__main__":
     unittest.main()
