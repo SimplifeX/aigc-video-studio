@@ -73,7 +73,9 @@ def check_unit_tests():
     ran = 0
     for s in sorted(os.listdir(SKILLS_DIR)):
         test_dir = os.path.join(SKILLS_DIR, s, "tests")
-        if os.path.isdir(test_dir):
+        if os.path.isdir(test_dir) and any(
+            fn.startswith("test_") and fn.endswith(".py") for fn in os.listdir(test_dir)
+        ):
             print(f"[TEST] discovering tests in skills/{s}/tests")
             sp.check_call([sys.executable, "-m", "unittest", "discover", "-s", test_dir, "-v"])
             ran += 1
