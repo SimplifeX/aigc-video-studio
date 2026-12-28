@@ -28,7 +28,7 @@ generateAudio: true, watermark: false
 
 - **分辨率实测真相（720p vs 所谓 1080p = 768p）**：同首帧、同提示词单变量 A/B 实测表明，画布 `vquality: "720"` 输出 **`704×1248`（横 `1248×704`）**，而填 `vquality: "1080"` 实际仅输出 **`736×1344`（横 `1344×736`）**——本质只是 H3 原生约 **768p 上限档**（总像素仅比 720p 多 **+12.6%**，距离真 1080p 差一半以上，中后段 Laplacian 锐度方差 `1.00x–1.02x` 肉眼几乎无代差）。因此**全片默认统一使用 `vquality: "720"`**（稳快且尺寸统一、免去混剪缩放损耗）；解决崩脸应优先靠**极小远景改背影构图 + 去遮嘴/收敛转头 + 按需使用 `videoPreset: "final"`（20 步精修）**，不要寄希望于“假 1080p”。
 - **时长上限说明**：官方 H3 手册（`references/h3/90-official.md`）明确单次输出硬上限为 **4–15 秒**。尽管部分渠道/工作台 UI 开放到 `4–30s`，但 `15–30s` 属渠道扩展且未经官方承诺，**默认禁用**（除非用户显式要求并先单镜实测）。
-- **并发与时长加权水位**：默认视频并发上限 `config.limits.video_concurrency = 3`，严禁一次性批量排入十几条长镜（实测曾触发全批 30 分钟前端排队超时雪崩）；按时长加权核算槽位（4–7s 占 `1.0` 槽、≥10s 长镜占 `1.5` 槽、`Ref2VA` 占 `2.0` 槽），可用 `scripts/canvas_queue_guard.py --state <canvas_state.json>` 自动核算可投递数量；实行**「完成 1 条立即补位 1 条」**滚动推进，且与 Stage 3/4 后续首帧生成并行，每次收片立刻更新 `state.json`。
+- **并发与时长加权水位（经验估算可配置）**：默认视频并发上限 `config.limits.video_concurrency = 3`，严禁一次性批量排入十几条长镜（实测曾触发全批 30 分钟前端排队超时雪崩）；每次补位仍须先调实时 `generation_get_status`，并用 `scripts/canvas_queue_guard.py --state <canvas_state.json> --status <gen_status.json>` 按可配置经验权重估算 4 档可投递余量（默认估算：短镜 ≤7s `1.0`、中镜 8–9s `1.25`、长镜 ≥10s `1.5`、`Ref2VA` `2.0`）；实行**「完成 1 条立即补位 1 条」**滚动推进，且与 Stage 3/4 后续首帧生成并行，每次收片立刻更新 `state.json`。
 - **多参考生图与 Ref2VA 防超时护栏**：`qwen-image-2.1` 挂 `≥4` 张 3K 参考图叠加 `quality: "high"` 极易触发上游显存/改图超时（H3 仅消费 720p），请控制在 `≤3` 参考图或改用 `quality: "medium"`；`Ref2VA` 模式下避免使用 `videoPreset: "action"`（实测偶发静默卡死在 `loading`，切回 `default` 稳过）。
 
 ## 17k+5 帧网格换算表（24 FPS）

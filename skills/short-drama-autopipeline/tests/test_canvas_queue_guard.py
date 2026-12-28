@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""canvas_queue_guard.py 单元测试。"""
+"""canvas_queue_guard.py 单元测试（含任务 ID 去重、未知活跃任务阻断、生图超并发 strict 与脱敏真实状态样本）。"""
 import json
 import os
 import shutil
@@ -57,37 +57,77 @@ class TestCanvasQueueGuard(unittest.TestCase):
                 },
             ]
         }
+        # 同 ID v1 同时出现在 status.tasks 中，必须按任务 ID 去重不重复扣槽
+        status_data = {
+            "summary": {"running": 2, "queued": 0},
+            "tasks": [
+                {"id": "v1", "status": "running", "model": "ch::minimax-h3"},
+                {"id": "v2", "status": "loading", "model": "ch::minimax-h3"},
+            ],
+        }
         proj_state = {
             "shots": [{"id": "s00", "video_node": "already_known", "video_bytes": 1234}]
         }
-        res = canvas_queue_guard.analyze_canvas(state, project_state=proj_state)
-        # v1 (12s -> 1.5) + v2 (reference -> 2.0) = 3.5 > 3.0 -> 0 safe slots
+        res = canvas_queue_guard.analyze_canvas(state, status_data=status_data, project_state=proj_state)
+        self.assertTrue(res["weights_are_configurable_estimates"])
+        self.assertFalse(res["needs_verification"])
         self.assertEqual(res["video_queue"]["active_count"], 2)
         self.assertEqual(res["video_queue"]["weighted_slots_used"], 3.5)
-        self.assertEqual(res["video_queue"]["safe_to_submit_short"], 0)
-        self.assertEqual(res["video_queue"]["safe_to_submit_long"], 0)
+        self.assertEqual(res["video_queue"]["safe_to_submit"], {"short": 0, "medium": 0, "long": 0, "ref2va": 0})
         self.assertEqual(len(res["idle_configs"]), 2)
         self.assertEqual(len(res["newly_completed"]), 1)
-        self.assertEqual(res["newly_completed"][0]["id"], "done_v")
         self.assertEqual(res["recommended_poll_sec"], 240)
-        # 4 risk warnings: ref2va+action, qwen 4-ref high, seconds=15, vquality=1080
         self.assertEqual(len(res["risk_warnings"]), 4)
 
-    def test_cli_json_and_strict_exit(self):
-        state_path = os.path.join(self.tmp, "state.json")
+    def test_unknown_active_tasks_block_submission_and_require_poll(self):
+        """回归：画布 nodes 为空但 status 报 running=2 时，必须标记未知等待核实，禁止放行新任务与 0s 轮询。"""
+        res = canvas_queue_guard.analyze_canvas(
+            {"nodes": []},
+            status_data={"summary": {"running": 2, "queued": 0}, "tasks": []},
+        )
+        self.assertTrue(res["needs_verification"])
+        self.assertEqual(res["unknown_active"]["count"], 2)
+        self.assertEqual(res["video_queue"]["safe_to_submit"], {"short": 0, "medium": 0, "long": 0, "ref2va": 0})
+        self.assertEqual(res["image_queue"]["safe_to_submit"], 0)
+        self.assertGreater(res["recommended_poll_sec"], 0)
+
+    def test_strict_fails_on_image_concurrency_overflow(self):
+        """回归：5 个运行中的图片节点超过默认上限 4 时，--strict 必须返回退出码 1。"""
+        state_path = os.path.join(self.tmp, "img_overflow.json")
+        nodes = [
+            {"id": f"img_{i}", "type": "image", "title": f"I{i}", "status": "running", "metadata": {"model": "ch::qwen-image-2.1"}}
+            for i in range(5)
+        ]
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump({"nodes": nodes}, fh)
+        proc = sp.run(
+            [sys.executable, os.path.join(SCRIPTS_DIR, "canvas_queue_guard.py"), "--state", state_path, "--json", "--strict"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["image_queue"]["over_limit"])
+        self.assertEqual(out["image_queue"]["safe_to_submit"], 0)
+
+    def test_four_tier_video_capacity_on_sanitized_state(self):
+        """脱敏真实画布结构：1 条 8s 中镜在跑（1.25 槽）时，4 档剩余可投递数分别精确计算。"""
+        state_path = os.path.join(self.tmp, "sanitized.json")
         with open(state_path, "w", encoding="utf-8") as fh:
             json.dump({
                 "nodes": [
-                    {"id": "c1", "type": "config", "title": "ok", "metadata": {"model": "ch::minimax-h3", "seconds": 5, "vquality": "720"}},
+                    {"id": "v_med", "type": "video", "title": "S03_8s", "status": "running", "metadata": {"model": "ch::minimax-h3", "seconds": 8, "vquality": "720"}},
+                    {"id": "c_idle", "type": "config", "title": "S04_cfg", "status": "idle", "metadata": {"model": "ch::minimax-h3", "seconds": 5, "vquality": "720"}},
                 ]
             }, fh)
-        cmd = [sys.executable, os.path.join(SCRIPTS_DIR, "canvas_queue_guard.py"), "--state", state_path, "--json", "--strict"]
-        proc = sp.run(cmd, capture_output=True, text=True)
+        proc = sp.run(
+            [sys.executable, os.path.join(SCRIPTS_DIR, "canvas_queue_guard.py"), "--state", state_path, "--json", "--strict"],
+            capture_output=True, text=True,
+        )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
-        self.assertEqual(out["video_queue"]["safe_to_submit_short"], 3)
-        self.assertEqual(out["video_queue"]["safe_to_submit_long"], 2)
-        self.assertEqual(out["recommended_poll_sec"], 0)
+        # 剩余 3.0 - 1.25 = 1.75 槽 -> short(1.0)=1, medium(1.25)=1, long(1.5)=1, ref2va(2.0)=0
+        self.assertEqual(out["video_queue"]["safe_to_submit"], {"short": 1, "medium": 1, "long": 1, "ref2va": 0})
+        self.assertEqual(out["recommended_poll_sec"], 150)
 
 
 if __name__ == "__main__":

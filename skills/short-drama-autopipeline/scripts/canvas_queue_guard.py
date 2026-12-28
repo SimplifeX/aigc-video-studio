@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """画布 GPU 队列并发水位守护与紧凑状态摘要脚本。
 
-将动辄 100KB–500KB 的 `canvas_get_state` / `generation_get_status` 落盘 JSON
-压缩为 <1KB 的调度决策摘要，避免 Agent 反复整读大 JSON 消耗上下文，并按
-镜头时长加权核算远端 GPU 槽位，防止超并发引发 30 分钟排队超时雪崩。
+本脚本用于辅助解析并压缩 `canvas_get_state` 与实时 `generation_get_status` 的落盘 JSON，
+**不替代实时状态查询**。通过 <1KB 摘要降低 Agent 上下文消耗，并基于可配置的经验权重估算
+远端队列水位与提交前风险配置。
 
 用法:
-  python3 canvas_queue_guard.py --state canvas_state.json [--status gen_status.json] \
-      [--project-state state.json] [--config config.json] [--json]
+  python3 canvas_queue_guard.py --state canvas_state.json --status gen_status.json \
+      [--project-state state.json] [--config config.json] [--json] [--strict]
 """
 import argparse
 import json
@@ -15,9 +15,13 @@ import math
 import os
 import sys
 
+# 经验权重均为可配置估算值，可通过 config.json 的 limits 段覆盖
 DEFAULT_LIMITS = {
-    "video_concurrency": 3,
+    "video_concurrency": 3.0,
     "image_concurrency": 4,
+    "short_shot_weight": 1.0,
+    "medium_shot_seconds": 8,
+    "medium_shot_weight": 1.25,
     "long_shot_seconds": 10,
     "long_shot_weight": 1.5,
     "ref2va_weight": 2.0,
@@ -47,8 +51,8 @@ def load_limits(config_path: str) -> dict:
     return limits
 
 
-def video_slot_weight(md: dict, limits: dict) -> float:
-    """按视频时长与模式估算远端 GPU 槽位权重。"""
+def video_slot_weight(md: dict, limits: dict) -> tuple:
+    """按视频时长与模式返回 (档位名, 估算槽位权重)。"""
     mode = str(md.get("videoMode") or md.get("mode") or "").lower()
     sec_raw = md.get("seconds") or md.get("duration") or 5
     try:
@@ -56,18 +60,16 @@ def video_slot_weight(md: dict, limits: dict) -> float:
     except (TypeError, ValueError):
         sec = 5.0
 
-    weight = 1.0
-    if sec >= float(limits.get("long_shot_seconds", 10)):
-        weight = max(weight, float(limits.get("long_shot_weight", 1.5)))
-    elif sec >= 8:
-        weight = max(weight, 1.25)
-
     if mode == "reference":
-        weight = max(weight, float(limits.get("ref2va_weight", 2.0)))
-    return weight
+        return "ref2va", float(limits.get("ref2va_weight", 2.0))
+    if sec >= float(limits.get("long_shot_seconds", 10)):
+        return "long", float(limits.get("long_shot_weight", 1.5))
+    if sec >= float(limits.get("medium_shot_seconds", 8)):
+        return "medium", float(limits.get("medium_shot_weight", 1.25))
+    return "short", float(limits.get("short_shot_weight", 1.0))
 
 
-def _is_video_config(node: dict) -> bool:
+def _is_video_node(node: dict) -> bool:
     md = node.get("metadata") or {}
     model = str(md.get("model") or "").lower()
     ntype = str(node.get("type") or "").lower()
@@ -76,8 +78,8 @@ def _is_video_config(node: dict) -> bool:
     return bool(md.get("videoMode") or md.get("vquality") or md.get("seconds"))
 
 
-def _is_image_config(node: dict) -> bool:
-    if _is_video_config(node):
+def _is_image_node(node: dict) -> bool:
+    if _is_video_node(node):
         return False
     md = node.get("metadata") or {}
     model = str(md.get("model") or "").lower()
@@ -103,33 +105,51 @@ def _known_bytes(project_state: dict) -> set:
     return known
 
 
+def _classify_status_task(task: dict, node_map: dict):
+    """尝试结合画布节点信息将 generation_get_status 的任务条目归类为 video / image / unknown。"""
+    tid = str(task.get("id") or task.get("nodeId") or task.get("configNodeId") or "")
+    node = node_map.get(tid) or node_map.get(str(task.get("nodeId") or "")) or node_map.get(str(task.get("configNodeId") or ""))
+    if node is not None:
+        if _is_video_node(node):
+            return "video", node.get("metadata") or {}
+        if _is_image_node(node):
+            return "image", node.get("metadata") or {}
+    kind_hint = str(task.get("mode") or task.get("type") or task.get("kind") or "").lower()
+    model_hint = str(task.get("model") or "").lower()
+    if "video" in kind_hint or "h3" in model_hint or "minimax" in model_hint:
+        return "video", task
+    if "image" in kind_hint or "qwen" in model_hint or "moss" in model_hint:
+        return "image", task
+    return "unknown", task
+
+
 def analyze_canvas(state: dict, status_data=None, project_state=None, limits=None) -> dict:
     limits = dict(DEFAULT_LIMITS, **(limits or {}))
     nodes = state.get("nodes") or []
+    node_map = {str(n.get("id") or ""): n for n in nodes if n.get("id")}
     known_done = _known_bytes(project_state)
 
     active_statuses = {"running", "loading", "queued", "pending", "processing"}
     failed_statuses = {"failed", "error", "timeout"}
 
-    running_videos = []
-    running_images = []
+    running_videos = {}  # id -> dict（按任务/节点 ID 去重）
+    running_images = {}
+    unknown_active = {}
     idle_configs = []
     failed_nodes = []
     newly_completed = []
     risk_warnings = []
 
-    video_slot_used = 0.0
-    image_slot_used = 0
     max_active_sec = 0.0
 
     for node in nodes:
-        nid = node.get("id") or ""
+        nid = str(node.get("id") or "")
         ntype = str(node.get("type") or "").lower()
         title = (node.get("title") or nid).splitlines()[0][:48]
         md = node.get("metadata") or {}
         st = str(node.get("status") or md.get("status") or "").lower()
 
-        # 检查已落盘节点（以 bytes > 0 为唯一判真标准）
+        # 已落盘节点（bytes > 0 为唯一判真标准）
         if ntype == "video":
             b = int(md.get("bytes") or 0)
             if b > 0:
@@ -146,19 +166,19 @@ def analyze_canvas(state: dict, status_data=None, project_state=None, limits=Non
 
         # 活跃与异常节点统计
         if st in active_statuses:
-            if ntype == "video" or _is_video_config(node):
-                w = video_slot_weight(md, limits)
-                video_slot_used += w
+            if ntype == "video" or _is_video_node(node):
+                tier, w = video_slot_weight(md, limits)
                 try:
                     max_active_sec = max(max_active_sec, float(md.get("seconds") or 5))
                 except (TypeError, ValueError):
                     pass
-                running_videos.append({"id": nid, "title": title, "status": st, "weight": w})
-            elif ntype == "image" or _is_image_config(node):
-                image_slot_used += 1
-                running_images.append({"id": nid, "title": title, "status": st})
+                running_videos[nid] = {"id": nid, "title": title, "status": st, "tier": tier, "weight": w}
+            elif ntype == "image" or _is_image_node(node):
+                running_images[nid] = {"id": nid, "title": title, "status": st}
+            else:
+                unknown_active[nid] = {"id": nid, "title": title, "status": st}
         elif st == "idle" and ("config" in ntype or md.get("model")):
-            idle_configs.append({"id": nid, "title": title, "kind": "video" if _is_video_config(node) else "image"})
+            idle_configs.append({"id": nid, "title": title, "kind": "video" if _is_video_node(node) else "image"})
         elif st in failed_statuses:
             err = str(md.get("error") or md.get("errorMessage") or "")[:80]
             failed_nodes.append({"id": nid, "title": title, "status": st, "error": err})
@@ -190,48 +210,108 @@ def analyze_canvas(state: dict, status_data=None, project_state=None, limits=Non
                     f"{nid}({title}): Ref2VA 搭配 videoPreset=action 存在静默卡死风险，建议切回 default"
                 )
 
-    # 合并可选的 generation_get_status 结果（补全未写入节点 metadata 的 queued/running）
+    # 合并实时 generation_get_status 结果：按任务 ID 去重，未归类活跃任务显式标记 unknown 阻塞盲发
     status_summary = {}
+    unexplained_active_count = 0
     if isinstance(status_data, dict):
         status_summary = status_data.get("summary") or {}
+        for task in status_data.get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            tst = str(task.get("status") or "").lower()
+            if tst not in active_statuses:
+                continue
+            tid = str(task.get("id") or task.get("nodeId") or task.get("configNodeId") or "")
+            if not tid:
+                unexplained_active_count += 1
+                continue
+            if tid in running_videos or tid in running_images or tid in unknown_active:
+                continue
+            kind, meta = _classify_status_task(task, node_map)
+            if kind == "video":
+                tier, w = video_slot_weight(meta, limits)
+                try:
+                    max_active_sec = max(max_active_sec, float(meta.get("seconds") or 5))
+                except (TypeError, ValueError):
+                    pass
+                running_videos[tid] = {"id": tid, "title": str(task.get("title") or tid)[:48], "status": tst, "tier": tier, "weight": w}
+            elif kind == "image":
+                running_images[tid] = {"id": tid, "title": str(task.get("title") or tid)[:48], "status": tst}
+            else:
+                unknown_active[tid] = {"id": tid, "title": str(task.get("title") or tid)[:48], "status": tst}
+
         if status_summary:
-            active_from_status = int(status_summary.get("running", 0)) + int(status_summary.get("queued", 0))
-            if active_from_status > len(running_videos) + len(running_images):
-                # 保守扣减未分类任务，防止低估远端队列负载
-                extra = active_from_status - (len(running_videos) + len(running_images))
-                video_slot_used += extra
+            summary_active = int(status_summary.get("running", 0)) + int(status_summary.get("queued", 0))
+            accounted = len(running_videos) + len(running_images) + len(unknown_active) + unexplained_active_count
+            if summary_active > accounted:
+                unexplained_active_count += summary_active - accounted
 
-    max_v = float(limits.get("video_concurrency", 3))
+    unknown_total = len(unknown_active) + unexplained_active_count
+    needs_verification = unknown_total > 0
+
+    video_slot_used = round(sum(v["weight"] for v in running_videos.values()), 2)
+    image_slot_used = len(running_images)
+    max_v = float(limits.get("video_concurrency", 3.0))
     max_i = int(limits.get("image_concurrency", 4))
-    rem_v = max(0.0, round(max_v - video_slot_used, 2))
-    safe_short_videos = int(math.floor(rem_v))
-    long_w = float(limits.get("long_shot_weight", 1.5))
-    safe_long_videos = int(math.floor(rem_v / long_w)) if long_w > 0 else 0
-    safe_images = max(0, max_i - image_slot_used)
 
-    # 自适应轮询间隔建议（减少无效 canvas_get_state 高频轮询）
+    if needs_verification:
+        # 存在无法归类的活跃任务时，保守暂停新提交并提示先核实实时队列
+        safe_by_tier = {"short": 0, "medium": 0, "long": 0, "ref2va": 0}
+        safe_images = 0
+    else:
+        rem_v = max(0.0, round(max_v - video_slot_used, 4))
+        w_short = float(limits.get("short_shot_weight", 1.0))
+        w_med = float(limits.get("medium_shot_weight", 1.25))
+        w_long = float(limits.get("long_shot_weight", 1.5))
+        w_ref = float(limits.get("ref2va_weight", 2.0))
+        safe_by_tier = {
+            "short": int(math.floor(rem_v / w_short)) if w_short > 0 else 0,
+            "medium": int(math.floor(rem_v / w_med)) if w_med > 0 else 0,
+            "long": int(math.floor(rem_v / w_long)) if w_long > 0 else 0,
+            "ref2va": int(math.floor(rem_v / w_ref)) if w_ref > 0 else 0,
+        }
+        safe_images = max(0, max_i - image_slot_used)
+
+    # 自适应轮询间隔建议（存在未归类活跃任务时也不得返回 0s）
     if running_videos:
         poll_sec = 240 if max_active_sec >= 10 else 150
+    elif needs_verification:
+        poll_sec = 60
     elif running_images:
         poll_sec = 45
     else:
         poll_sec = 0
 
+    over_video_limit = video_slot_used > max_v
+    over_image_limit = image_slot_used > max_i
+
     return {
         "total_nodes": len(nodes),
+        "weights_are_configurable_estimates": True,
+        "needs_verification": needs_verification,
+        "unknown_active": {
+            "count": unknown_total,
+            "ids": list(unknown_active.keys()),
+            "unlisted_summary_count": unexplained_active_count,
+        },
         "video_queue": {
             "active_count": len(running_videos),
-            "weighted_slots_used": round(video_slot_used, 2),
+            "weighted_slots_used": video_slot_used,
             "max_slots": max_v,
-            "safe_to_submit_short": safe_short_videos,
-            "safe_to_submit_long": safe_long_videos,
-            "active_ids": [v["id"] for v in running_videos],
+            "over_limit": over_video_limit,
+            "safe_to_submit": safe_by_tier,
+            "safe_to_submit_short": safe_by_tier["short"],
+            "safe_to_submit_medium": safe_by_tier["medium"],
+            "safe_to_submit_long": safe_by_tier["long"],
+            "safe_to_submit_ref2va": safe_by_tier["ref2va"],
+            "active_ids": list(running_videos.keys()),
         },
         "image_queue": {
-            "active_count": len(running_images),
+            "active_count": image_slot_used,
             "max_slots": max_i,
+            "over_limit": over_image_limit,
             "safe_to_submit": safe_images,
-            "active_ids": [im["id"] for im in running_images],
+            "active_ids": list(running_images.keys()),
         },
         "idle_configs": idle_configs,
         "failed_nodes": failed_nodes,
@@ -245,14 +325,17 @@ def analyze_canvas(state: dict, status_data=None, project_state=None, limits=Non
 def format_report(res: dict) -> str:
     vq = res["video_queue"]
     iq = res["image_queue"]
+    st = vq["safe_to_submit"]
     lines = [
         f"Nodes: {res['total_nodes']} | "
-        f"Video: {vq['active_count']} active ({vq['weighted_slots_used']}/{vq['max_slots']} weighted slots, "
-        f"submit<= {vq['safe_to_submit_short']} short / {vq['safe_to_submit_long']} long) | "
+        f"Video(est): {vq['active_count']} active ({vq['weighted_slots_used']}/{vq['max_slots']} slots, "
+        f"submit<= short:{st['short']} med:{st['medium']} long:{st['long']} ref2va:{st['ref2va']}) | "
         f"Image: {iq['active_count']}/{iq['max_slots']} (submit<= {iq['safe_to_submit']})",
-        f"Completed(new): {len(res['newly_completed'])} | Idle: {len(res['idle_configs'])} | "
-        f"Failed: {len(res['failed_nodes'])} | Next poll: {res['recommended_poll_sec']}s",
+        f"UnknownActive: {res['unknown_active']['count']} | Completed(new): {len(res['newly_completed'])} | "
+        f"Idle: {len(res['idle_configs'])} | Failed: {len(res['failed_nodes'])} | Next poll: {res['recommended_poll_sec']}s",
     ]
+    if res["needs_verification"]:
+        lines.append("  [WAIT/VERIFY] 实时状态存在无法归类的活跃任务，已暂扣全部新投递配额，请先核实实时队列详情。")
     if res["newly_completed"]:
         ids = ", ".join(f"{x['id']}({x['kind']},{x['bytes']}B)" for x in res["newly_completed"][:8])
         lines.append(f"  [NEW DONE] {ids}")
@@ -268,15 +351,15 @@ def format_report(res: dict) -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="画布 GPU 队列并发水位守护与紧凑摘要工具")
+    ap = argparse.ArgumentParser(description="画布 GPU 队列并发水位守护与紧凑摘要工具（配合实时 generation_get_status 使用）")
     ap.add_argument("--state", required=True, help="canvas_get_state 落盘 JSON 路径")
-    ap.add_argument("--status", default="", help="可选 generation_get_status 落盘 JSON 路径")
+    ap.add_argument("--status", default="", help="实时 generation_get_status 落盘 JSON 路径（推荐必传）")
     ap.add_argument("--project-state", default="", help="可选项目 state.json（过滤已收片节点）")
     ap.add_argument("--config", default="", help="可选 config.json 路径")
     ap.add_argument("--max-video-slots", type=float, default=0.0, help="覆盖视频最大加权并发槽位")
     ap.add_argument("--max-image-slots", type=int, default=0, help="覆盖生图最大并发槽位")
     ap.add_argument("--json", action="store_true", help="输出紧凑 JSON")
-    ap.add_argument("--strict", action="store_true", help="存在高风险配置或超并发时返回退出码 1")
+    ap.add_argument("--strict", action="store_true", help="视频/生图任一超并发、存在未归类活跃任务或高风险配置时返回退出码 1")
     args = ap.parse_args()
 
     state = load_json(args.state)
@@ -296,7 +379,9 @@ def main():
 
     if args.strict and (
         res["risk_warnings"]
-        or res["video_queue"]["weighted_slots_used"] > res["video_queue"]["max_slots"]
+        or res["needs_verification"]
+        or res["video_queue"]["over_limit"]
+        or res["image_queue"]["over_limit"]
     ):
         sys.exit(1)
 
