@@ -19,7 +19,9 @@ import json
 import os
 import re
 import shutil
+import subprocess as sp
 import sys
+import tempfile
 import time
 from urllib.parse import urlparse
 
@@ -153,43 +155,124 @@ def build_size_index(blob_dir: str, minutes: int, min_bytes: int) -> dict:
     }
 
 
-def _same_file_fast(src: str, dst: str, expected_bytes: int) -> bool:
-    """快速判断目标文件是否已存在且与源文件大小/头尾字节一致（避免重复大文件拷贝）。"""
+def _files_equal_full(src: str, dst: str, expected_bytes: int, chunk_size: int = 1024 * 1024) -> bool:
+    """首尾 64 字节快速初筛 + 全量分块字节比对，确认目标文件与源文件完全一致。
+
+    若目标与源文件共享同一 inode（历史遗留硬链接），返回 False 以便通过原子替换断开硬链接，
+    防止外部工具原地编辑目标文件时改写浏览器 IndexedDB 原件。
+    """
     try:
         st_dst = os.stat(dst)
         if st_dst.st_size != expected_bytes:
             return False
         st_src = os.stat(src)
+        if st_src.st_size != expected_bytes:
+            return False
         if st_src.st_ino == st_dst.st_ino and st_src.st_dev == st_dst.st_dev:
-            return True
+            return False
         with open(src, "rb") as fs, open(dst, "rb") as fd:
+            # 1. 首尾 64 字节仅作快速初筛
             if fs.read(64) != fd.read(64):
                 return False
             if expected_bytes > 64:
-                fs.seek(max(0, expected_bytes - 64))
-                fd.seek(max(0, expected_bytes - 64))
+                tail_off = max(0, expected_bytes - 64)
+                fs.seek(tail_off)
+                fd.seek(tail_off)
                 if fs.read(64) != fd.read(64):
                     return False
+            # 2. 全量分块字节校验，杜绝同大小同首尾但中段不同的误跳过
+            if expected_bytes > 128:
+                fs.seek(64)
+                fd.seek(64)
+                remaining = expected_bytes - 128
+                while remaining > 0:
+                    step = min(chunk_size, remaining)
+                    if fs.read(step) != fd.read(step):
+                        return False
+                    remaining -= step
         return True
     except OSError:
         return False
 
 
-def transfer_blob(src: str, dst: str, expected_bytes: int, link_mode: str = "copy", force: bool = False) -> str:
-    """将单个 blob 同步到目标路径，返回 'skipped' | 'linked' | 'copied'。"""
-    if not force and _same_file_fast(src, dst, expected_bytes):
-        return "skipped"
-    if link_mode in ("hardlink", "auto"):
-        try:
-            if os.path.lexists(dst):
-                os.unlink(dst)
-            os.link(src, dst)
-            return "linked"
-        except OSError:
-            if link_mode == "hardlink":
-                # 跨盘符或文件系统不支持硬链接时降级复制，避免中断收片
+def _atomic_cow_clone(src: str, dst: str, expected_bytes: int) -> bool:
+    """尝试使用写时复制（macOS APFS `cp -c` / Linux `cp --reflink=always`）原子发布到 dst。"""
+    dst_dir = os.path.dirname(os.path.abspath(dst)) or "."
+    base = os.path.basename(dst)
+    fd, tmp_path = tempfile.mkstemp(dir=dst_dir, prefix=f".{base}.", suffix=".cowtmp")
+    os.close(fd)
+    os.unlink(tmp_path)  # cp -c / --reflink 需要目标路径尚不存在
+    try:
+        if sys.platform == "darwin":
+            cmd = ["cp", "-c", src, tmp_path]
+        elif sys.platform.startswith("linux"):
+            cmd = ["cp", "--reflink=always", src, tmp_path]
+        else:
+            return False
+        proc = sp.run(cmd, capture_output=True)
+        if proc.returncode != 0 or not os.path.isfile(tmp_path):
+            return False
+        if os.stat(tmp_path).st_size != expected_bytes:
+            return False
+        os.replace(tmp_path, dst)
+        return True
+    except OSError:
+        return False
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
                 pass
-    shutil.copy2(src, dst)
+
+
+def _atomic_copy_verified(src: str, dst: str, expected_bytes: int, copy_fn=None) -> None:
+    """复制到同目录临时文件并校验字节数后再 os.replace 原子替换，失败保留旧目标且绝不改写旧硬链接原件。"""
+    dst_dir = os.path.dirname(os.path.abspath(dst)) or "."
+    base = os.path.basename(dst)
+    fd, tmp_path = tempfile.mkstemp(dir=dst_dir, prefix=f".{base}.", suffix=".tmp")
+    os.close(fd)
+    try:
+        if copy_fn is not None:
+            copy_fn(src, tmp_path)
+        else:
+            with open(src, "rb") as fs, open(tmp_path, "wb") as ft:
+                shutil.copyfileobj(fs, ft, length=1024 * 1024)
+            try:
+                shutil.copystat(src, tmp_path)
+            except OSError:
+                pass
+        actual_size = os.stat(tmp_path).st_size
+        if actual_size != expected_bytes:
+            raise IOError(f"复制字节数校验失败：期望 {expected_bytes}B，实得 {actual_size}B")
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def transfer_blob(
+    src: str,
+    dst: str,
+    expected_bytes: int,
+    link_mode: str = "copy",
+    force: bool = False,
+    copy_fn=None,
+) -> str:
+    """将单个 blob 安全同步到目标路径，返回 'skipped' | 'cloned' | 'copied'。
+
+    永不对浏览器原件创建可写硬链接；覆盖始终经同目录临时文件 + 校验 + os.replace 原子发布。
+    """
+    if not force and _files_equal_full(src, dst, expected_bytes):
+        return "skipped"
+    if link_mode in ("clone", "auto") and copy_fn is None:
+        if _atomic_cow_clone(src, dst, expected_bytes):
+            return "cloned"
+    _atomic_copy_verified(src, dst, expected_bytes, copy_fn=copy_fn)
     return "copied"
 
 
@@ -285,8 +368,8 @@ def main():
     ap.add_argument(
         "--link-mode",
         default="copy",
-        choices=["copy", "hardlink", "auto"],
-        help="同步方式：copy（默认复制）/ hardlink 或 auto（同盘零拷贝硬链接，跨盘自动回退复制）",
+        choices=["copy", "clone", "auto"],
+        help="同步方式：copy（默认原子复制）/ clone 或 auto（优先写时复制 CoW clone，不共享可变硬链接，失败自动回退原子复制）",
     )
     ap.add_argument("--force", action="store_true", help="强制覆盖已存在的同尺寸文件（默认跳过未变更文件实现增量同步）")
     ap.add_argument("--workers", type=int, default=0, help="并行同步线程数（默认自动，最多 8）")
@@ -347,7 +430,7 @@ def main():
             "kind": item["kind"],
         })
 
-    counts = {"copied": 0, "linked": 0, "skipped": 0}
+    counts = {"copied": 0, "cloned": 0, "skipped": 0}
     if transfers:
         n_workers = args.workers if args.workers > 0 else min(8, max(1, os.cpu_count() or 4), len(transfers))
         if n_workers <= 1 or len(transfers) == 1:
@@ -369,7 +452,7 @@ def main():
     print(f"blob 目录: {blob_dir}")
     print(
         f"收 {len(manifest)} 项 -> {args.out}"
-        f"（复制 {counts['copied']} / 硬链 {counts['linked']} / 跳过 {counts['skipped']}；manifest.json 记录节点映射）"
+        f"（复制 {counts['copied']} / 写时复制 {counts['cloned']} / 跳过 {counts['skipped']}；manifest.json 记录节点映射）"
     )
 
     if skipped_small:
