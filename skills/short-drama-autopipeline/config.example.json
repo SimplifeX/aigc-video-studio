@@ -19,6 +19,11 @@
   },
   "limits": {
     "video_concurrency": 3,
+    "image_concurrency": 4,
+    "long_shot_seconds": 10,
+    "long_shot_weight": 1.5,
+    "ref2va_weight": 2.0,
+    "max_ref_images_high_quality": 3,
     "fanout": 4,
     "vquality": "720",
     "max_seconds": 14,

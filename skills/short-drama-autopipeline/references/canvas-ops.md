@@ -29,7 +29,11 @@
 ## 提交前必做
 
 - **先读配置再提交**：`workbench_image_get_config` / `workbench_video_get_config` 拿当前模型 ID（形如 `<渠道ID>::moss-image`、`<渠道ID>::qwen-image-2.1`、`<渠道ID>::minimax-h3`）。渠道会换，写死旧值会静默不启动。
-- **查队列空闲**：`generation_get_status`（scope=canvas）确认 running 数量；默认视频并发上限 `config.limits.video_concurrency = 3`，第 4 条可能直接报「请求失败」。
+- **查实时队列 + 水位摘要守护（不替代实时查询，禁整读大 JSON）**：每次补位前，先调 `generation_get_status`（`scope=canvas`）获取实时队列，再对 `canvas_get_state` 与 `generation_get_status` 落盘文件运行：
+  ```bash
+  python3 scripts/canvas_queue_guard.py --state <canvas_state.json> --status <gen_status.json> --project-state state.json [--config config.json]
+  ```
+  脚本会在 `<1KB` 输出中按任务 ID 去重，给出**基于可配置经验权重估算的 4 档视频剩余槽位**（默认估算：短镜 ≤7s = `1.0`、中镜 8–9s = `1.25`、长镜 ≥10s = `1.5`、`Ref2VA` = `2.0`，均可在 `config.json` `limits` 中调整）、生图并发余量、待补触的 `idle` 节点与建议轮询间隔；若实时状态中存在无法归类的活跃任务，脚本会显式标注 `WAIT/VERIFY` 并暂扣新投递配额直至核实。
 
 ## 节点操作模式（`canvas_apply_ops`）
 
