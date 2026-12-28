@@ -50,6 +50,14 @@ class TestPerfScripts(unittest.TestCase):
         self.assertLessEqual(abs(data[0]["hz"] - 140.0), 5.0)
         self.assertLessEqual(abs(data[1]["hz"] - 320.0), 5.0)
 
+        res_cap = sp.run(
+            [sys.executable, os.path.join(SCRIPTS_DIR, "f0_check.py"), w1, w2, "--workers", "32", "--json"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_cap.returncode, 0, res_cap.stderr)
+        self.assertIn("已自动封顶为 8", res_cap.stderr)
+
     def test_contact_sheet_parallel_jpeg_draft(self):
         imgs = []
         for i in range(8):

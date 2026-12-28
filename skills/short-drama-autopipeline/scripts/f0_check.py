@@ -255,7 +255,15 @@ def main():
             print(f"[OK] 角色 [{args.role}] 实测 {hz}Hz 位于基准区间 [{lo_hz}, {hi_hz}]Hz 内。", file=sys.stderr)
         return
 
-    n_workers = args.workers if args.workers > 0 else min(8, max(1, os.cpu_count() or 4), len(args.paths))
+    if args.workers < 0:
+        raise SystemExit(f"错误：--workers 不能为负（当前：{args.workers}）")
+    if args.workers > 8:
+        print(f"提示：--workers={args.workers} 超出上限 8，已自动封顶为 8。", file=sys.stderr)
+        req_workers = 8
+    else:
+        req_workers = args.workers
+    n_workers = req_workers if req_workers > 0 else min(8, max(1, os.cpu_count() or 4))
+    n_workers = max(1, min(n_workers, len(args.paths)))
     with ThreadPoolExecutor(max_workers=n_workers) as ex:
         futs = [
             ex.submit(analyze_file, p, args.start, args.end, args.min_hz, args.max_hz, role_range)
