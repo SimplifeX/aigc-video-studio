@@ -19,9 +19,9 @@
 不同通道与清晰度档位默认尺寸不同（例如画布 `720` 为 `1248×704` / `704×1248`，画布 `1080`（本质 768p）为 `1344×736` / `736×1344`，`fl2va` 直连默认 `1344×768`）。
 
 **高能效装配四原则（避免历史 65–97s 串行二次重编码瓶颈）**：
-1. **硬件编码优先**：按 `preflight.py` `[4/6]` 探测结果，macOS 优先用 `h264_videotoolbox`（Linux/Win 优先 `h264_nvenc`/`h264_qsv`），回退软编 `libx264` 时显式封顶 `-threads` 防多路争核；
-2. **并行增量归一化**：使用内置 `scripts/parallel_assemble.py --manifest timeline.json --out out/final.mp4` 并发归一化全部分镜，并按源文件与剪辑参数签名增量缓存（返修单镜时未改动镜头秒级跳过）；
-3. **禁止拼接阶段二次整片重编码**：所有归一化分镜已统一 `width×height`、`fps`、`pix_fmt=yuv420p`、`video_track_timescale` 与 `44.1kHz stereo AAC` 后，经 `ffprobe` 硬断言流签名完全一致，直接用 **`ffmpeg -f concat -safe 0 -i concat.txt -c copy -movflags +faststart`** 毫秒级无损拼接（仅在需叠加全片滤镜/软字幕烧录时才重编码）；
+1. **硬件编码实测探活 + 统一回退**：按 `preflight.py` `[4/6]` 探测结果，macOS 优先用 `h264_videotoolbox`（Linux/Win 优先 `h264_nvenc`/`h264_qsv`）；`parallel_assemble.py` 在 `auto` 模式下会先执行 1 帧真实试编探活，若受限环境初始化失败则整批统一回退软编 `libx264`（并按 worker 封顶 `-threads`），绝不混用编码器；
+2. **并行增量归一化（路径 + 内容哈希防误命中）**：使用内置 `scripts/parallel_assemble.py --manifest timeline.json --out out/final.mp4 [--audio-mode pad|drop]` 并发归一化全部分镜，按源路径 + 源文件完整 SHA-256 + 剪辑参数原子发布缓存（返修单镜时未改动镜头秒级跳过，换片或同大小同时间覆写必定失效）；
+3. **混合音轨策略与零重编码流拷贝拼接**：默认 `--audio-mode pad` 自动为无声片段补齐等长立体声静音轨，纯配乐/弃音项目传 `--audio-mode drop` 统一去音；全部归一化分镜统一 `width×height`、`fps`、`pix_fmt=yuv420p`、`video_track_timescale` 后，经 `ffprobe` 硬断言流签名一致直接走 **`-c copy -movflags +faststart`** 毫秒级无损拼接（仅需全片烧录滤镜时传 `--reencode`）；
 4. **独立脚本手写时的尺寸硬断言**：
 
 ```python
