@@ -261,7 +261,7 @@ def normalize_one(
             # 为无声片段自动补齐等长立体声静音轨，确保与有声片段无损拼接
             cmd += [
                 "-f", "lavfi", "-t", f"{seg_dur:.3f}",
-                "-i", f"anullsrc=channel_layouts=stereo:sample_rate={ar}",
+                "-i", f"anullsrc=channel_layout=stereo:sample_rate={ar}",
             ]
 
         if end is not None:
