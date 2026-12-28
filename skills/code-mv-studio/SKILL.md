@@ -42,7 +42,7 @@ Step 5 渲染与验收  全量编码封装无损原曲 → ffprobe 参数校验 
    - 必须从目标歌曲的曲风、情绪、歌词意象从零生长专属舞台、配色与视觉隐喻（反例：把轻快青春 R&B 的亮粉天空/夜市摊/日漫集中线硬套到悲伤抒情钢琴民谣，瞬间跳戏廉价；把通用终端弹窗壳硬套到梦幻抒情合成器曲风也会失去灵魂）。
 2. **完整歌词打轴与零裁切铁律**：
    - 先用 `faster_whisper` 跑出词级时间戳并对照官方原词核对同音错字；
-   - 若 macOS 环境中 `faster_whisper` 直接传文件路径报 PyAV `metadata_errors` 异常，先用 `ffmpeg` 转 16kHz 单声道 WAV，再读成 `numpy.float32` 数组直接传入 `model.transcribe(audio, word_timestamps=True)` 即可秒解；
+   - **高能效打轴规程**：多段打轴请使用单次模型加载 + `ffmpeg` 16kHz 单声道 PCM 管道直传 `numpy.float32`（零临时 WAV 落盘、绕开 PyAV `metadata_errors`），显式封顶 `cpu_threads`（≤4，多 Agent 并行时再减半），长纯间奏歌曲可按需启用 `--vad-filter` 并对照原词核验不漏弱声词（可直接复用同套件 `../ai-mv-film-studio/scripts/whisper_word_align.py`；若遇 OpenMP 冲突请排查并统一环境内 `libomp`）；
    - 高潮段落或完整段剪辑**必须完整唱完点题尾句并留足余韵再合书/落幕**，绝不允许提前收尾把最后一句裁掉半截。
 3. **拒绝“静态字幕 PPT 堆砌”**：
    - 文字本身必须是参与物理碰撞、撕裂、聚焦、甩镜的演员，或由实时骨骼动态角色与连续机关演出歌词意象；

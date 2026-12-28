@@ -17,7 +17,7 @@ updated: 2026-12-22
 
 ## 一、五阶段里程碑推进（防返工铁律）
 
-1. **阶段 1｜音频与歌词打轴**：分析原曲结构与 BPM；高潮快切句与关键拍点必用 `faster_whisper` 跑**逐词时间戳**（遇 PyAV `metadata_errors` 时先用 `ffmpeg` 转 16kHz 单声道 WAV，再以 `numpy.float32` 数组直接传入 `model.transcribe(audio, word_timestamps=True)`，代码模板见 [`references/continuity-and-qc.md`](./references/continuity-and-qc.md)）；
+1. **阶段 1｜音频与歌词打轴**：分析原曲结构与 BPM；高潮快切句与关键拍点必用内置 `scripts/whisper_word_align.py <audio> --segments <start:end,...> --json` 跑**逐词时间戳**（单次加载模型批量跑多段、通过 `ffmpeg` PCM 管道零临时文件绕开 macOS PyAV `metadata_errors`，并按并行 Agent 数封顶 `cpu_threads`；若遇 OpenMP 双运行时冲突应排查并统一环境中的 `libomp`，不建议盲设 `KMP_DUPLICATE_LIB_OK`）；
 2. **阶段 2｜3 张视觉圣经定稿**：先用 `moss-image` 生成 3 张代表不同光色与材质的核心定稿帧，经用户确认后锁定全片画风、角色比例与色温边界；
 3. **阶段 3｜高潮真动态样片（~24s）**：**严禁拿静态图 Ken Burns 推拉充当动态样片**。从第一版试看样片起就跑通 `moss-image → minimax-h3 (generateAudio: "false") → Remotion` 全真动态闭环；
 4. **阶段 4｜独立高潮版（如 Bridge 45s）→ 全片（3–5min）**：将高潮段分镜数组与字效组件封装为共享模块（如 `BridgeCut.tsx` 导出 `BRIDGE_SHOTS` 供 `FullMV.tsx` 复用），后续返修任何一镜两版自动同步；
