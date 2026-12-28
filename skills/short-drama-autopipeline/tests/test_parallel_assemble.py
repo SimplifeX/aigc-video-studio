@@ -234,6 +234,37 @@ class TestParallelAssemble(unittest.TestCase):
         )
         self.assertAlmostEqual(res["duration_sec"], 2.0, delta=0.15)
 
+        # 收紧 av_tolerance（1.2 -> 0.25）时不得误命中旧缓存
+        norm_tol = os.path.join(self.tmp, "n_tol")
+        m_one = {"width": 160, "height": 120, "fps": 24, "audio_rate": 44100, "shots": [{"id": "S01", "input": bad_clip}]}
+        parallel_assemble.assemble_manifest(
+            m_one, os.path.join(self.tmp, "tol_ok.mp4"), norm_tol, encoder_pref="libx264", av_tolerance=1.2, workers=1
+        )
+        with self.assertRaisesRegex(ValueError, "S01"):
+            parallel_assemble.assemble_manifest(
+                m_one, os.path.join(self.tmp, "tol_fail.mp4"), norm_tol, encoder_pref="libx264", av_tolerance=0.25, workers=1
+            )
+
+    def test_reversed_and_overrun_cuts_rejected_preserving_prior_output(self):
+        """回归：倒序区间（0.8->0.2）与越界区间（0->2 on 1s clip）必须报错并保留旧成片。"""
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe unavailable")
+
+        clip = os.path.join(self.tmp, "one_sec.mp4")
+        _make_clip(clip, "red", dur=1.0, with_audio=False)
+        out = os.path.join(self.tmp, "prior.mp4")
+        with open(out, "wb") as fh:
+            fh.write(b"prior export")
+
+        for start, end in ((0.8, 0.2), (0.0, 2.0)):
+            m = {"width": 160, "height": 120, "fps": 24, "shots": [{"id": "S01", "input": clip, "start": start, "end": end}]}
+            with self.assertRaisesRegex(ValueError, "S01"):
+                parallel_assemble.assemble_manifest(
+                    m, out, os.path.join(self.tmp, "norm_bad"), encoder_pref="libx264", workers=1
+                )
+            with open(out, "rb") as fh:
+                self.assertEqual(fh.read(), b"prior export")
+
 
 if __name__ == "__main__":
     unittest.main()

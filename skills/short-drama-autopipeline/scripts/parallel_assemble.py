@@ -157,8 +157,22 @@ def ffprobe_stream_durations(path: str) -> tuple:
     return v_dur, a_dur, fmt_dur
 
 
+def ffprobe_video_frames(path: str) -> int:
+    out = sp.check_output(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-count_frames", "-show_entries", "stream=nb_read_frames",
+            "-of", "csv=p=0", path,
+        ],
+        text=True,
+    ).strip()
+    if not out or out == "N/A":
+        return 0
+    return int(out)
+
+
 def ffprobe_stream_signature(path: str, expect_audio: bool = True) -> str:
-    """返回流的关键归一化签名：WxH|fps|pix_fmt|vcodec（及可选音频流签名）。"""
+    """返回流的关键归一化签名：WxH|fps|pix_fmt|vcodec（及可选音频流签名），并断言视频流非空。"""
     v_out = sp.check_output(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -167,6 +181,8 @@ def ffprobe_stream_signature(path: str, expect_audio: bool = True) -> str:
         ],
         text=True,
     ).strip()
+    if not v_out:
+        raise AssertionError(f"分镜缺少有效视频流 v:0：{path}")
     if not expect_audio:
         return f"v={v_out}|a=none"
     a_out = sp.check_output(
@@ -177,6 +193,8 @@ def ffprobe_stream_signature(path: str, expect_audio: bool = True) -> str:
         ],
         text=True,
     ).strip()
+    if not a_out:
+        raise AssertionError(f"分镜缺少预期音频流 a:0：{path}")
     return f"v={v_out}|a={a_out}"
 
 
@@ -200,8 +218,9 @@ def shot_fingerprint(
     hw_bitrate: str,
     audio_mode: str,
     av_mismatch: str,
+    av_tolerance: float,
 ) -> str:
-    """包含源绝对路径、源文件完整内容 SHA-256 及全部归一化参数，用于内容寻址缓存命名。"""
+    """包含源绝对路径、源文件完整内容 SHA-256 及全部归一化参数（含 av_tolerance），用于内容寻址缓存命名。"""
     payload = {
         "src_path": os.path.abspath(src),
         "src_sha256": file_sha256(src),
@@ -212,6 +231,7 @@ def shot_fingerprint(
         "hw_bitrate": hw_bitrate,
         "audio_mode": audio_mode,
         "av_mismatch": av_mismatch,
+        "av_tolerance": round(float(av_tolerance), 4),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:32]
 
@@ -235,16 +255,51 @@ def normalize_one(
     if not os.path.isfile(src):
         raise FileNotFoundError(f"缺少分镜视频：{src}")
 
-    fp = shot_fingerprint(src, shot, target, codec, crf, hw_bitrate, audio_mode, av_mismatch)
-    # 以内容签名命名缓存产物：单次原子 os.replace 即发布，从结构上杜绝视频与签名文件错配
-    dst = os.path.join(norm_dir, f"{sid}_norm_{fp[:16]}.mp4")
-    if not force and os.path.isfile(dst) and os.path.getsize(dst) > 0:
-        return sid, dst, True
-
-    w, h, fps, ar = int(target["width"]), int(target["height"]), int(target["fps"]), int(target["audio_rate"])
     ss = shot.get("start")
     end = shot.get("end")
     ss_val = float(ss) if ss is not None else 0.0
+    if ss_val < 0:
+        raise ValueError(f"分镜 {sid} 起始时间 start({ss_val}) 不能为负")
+    if end is not None and float(end) <= ss_val:
+        raise ValueError(f"分镜 {sid} 剪辑区间非法：end({end}) 必须大于 start({ss_val})")
+
+    v_raw, a_raw, fmt_dur = ffprobe_stream_durations(src)
+    if v_raw is None or v_raw <= 0:
+        raise ValueError(f"分镜 {sid} 缺少有效视频轨或时长异常：{src}")
+    if ss_val >= v_raw - 0.01:
+        raise ValueError(f"分镜 {sid} 起始时间 start({ss_val:.3f}s) 超出源视频轨时长({v_raw:.3f}s)")
+    if end is not None and float(end) > v_raw + 0.05:
+        raise ValueError(f"分镜 {sid} 剪辑越界：end({float(end):.3f}s) 超出源视频轨时长({v_raw:.3f}s)")
+
+    has_audio = a_raw is not None or ffprobe_has_audio(src)
+    v_avail = max(0.0, v_raw - ss_val)
+    a_avail = max(0.0, (a_raw if a_raw is not None else fmt_dur) - ss_val) if has_audio else 0.0
+
+    if end is not None:
+        req_dur = float(end) - ss_val
+        v_eff = min(v_avail, req_dur)
+        a_eff = min(a_avail, req_dur) if has_audio else 0.0
+        seg_dur = req_dur
+    else:
+        v_eff = v_avail
+        a_eff = a_avail if has_audio else 0.0
+        seg_dur = v_eff
+
+    # 命中缓存前即执行音画时长差检查，确保收紧 av_tolerance 时不会复用旧缓存
+    av_delta = abs(v_eff - a_eff) if (audio_mode == "pad" and has_audio) else 0.0
+    if audio_mode == "pad" and has_audio and av_delta > av_tolerance and av_mismatch == "error":
+        raise ValueError(
+            f"分镜 {sid} 音视频时长不一致（视频={v_eff:.3f}s，音频={a_eff:.3f}s，差值={av_delta:.3f}s > {av_tolerance:.2f}s），"
+            "直接拼接会在切点停帧。请显式指定 --av-mismatch trim-audio（按视频裁音）/ pad-audio（短音频补静音）/ keep（保留原轨）。"
+        )
+
+    fp = shot_fingerprint(src, shot, target, codec, crf, hw_bitrate, audio_mode, av_mismatch, av_tolerance)
+    # 以内容签名命名缓存产物：单次原子 os.replace 即发布，从结构上杜绝视频与签名文件错配
+    dst = os.path.join(norm_dir, f"{sid}_norm_{fp[:16]}.mp4")
+    if not force and os.path.isfile(dst) and os.path.getsize(dst) > 0:
+        return sid, dst, True, seg_dur
+
+    w, h, fps, ar = int(target["width"]), int(target["height"]), int(target["fps"]), int(target["audio_rate"])
     gain_db = float(shot.get("gain_db", 0.0))
     a_extra = (shot.get("audio_extra") or "").strip()
     if a_extra and not a_extra.endswith(","):
@@ -253,28 +308,6 @@ def normalize_one(
     if v_extra and not v_extra.endswith(","):
         v_extra += ","
 
-    v_raw, a_raw, fmt_dur = ffprobe_stream_durations(src)
-    has_audio = a_raw is not None or ffprobe_has_audio(src)
-    v_avail = max(0.0, (v_raw if v_raw is not None else fmt_dur) - ss_val)
-    a_avail = max(0.0, (a_raw if a_raw is not None else fmt_dur) - ss_val) if has_audio else 0.0
-
-    if end is not None:
-        req_dur = max(0.05, float(end) - ss_val)
-        v_eff = min(v_avail, req_dur)
-        a_eff = min(a_avail, req_dur) if has_audio else 0.0
-    else:
-        v_eff = max(0.05, v_avail)
-        a_eff = a_avail if has_audio else 0.0
-
-    # 音画时长明显不一致检测（防止拼接切点静默停帧或自动截掉对白）
-    av_delta = abs(v_eff - a_eff) if (audio_mode == "pad" and has_audio) else 0.0
-    if audio_mode == "pad" and has_audio and av_delta > av_tolerance and av_mismatch == "error":
-        raise ValueError(
-            f"分镜 {sid} 音视频时长不一致（视频={v_eff:.3f}s，音频={a_eff:.3f}s，差值={av_delta:.3f}s > {av_tolerance:.2f}s），"
-            "直接拼接会在切点停帧。请显式指定 --av-mismatch trim-audio（按视频裁音）/ pad-audio（短音频补静音）/ keep（保留原轨）。"
-        )
-
-    seg_dur = v_eff if end is None else max(0.05, float(end) - ss_val)
     vf = (
         f"{v_extra}scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=increase,"
         f"crop={w}:{h},setsar=1,fps={fps}"
@@ -323,6 +356,9 @@ def normalize_one(
         if proc.returncode != 0:
             raise RuntimeError(f"分镜 {sid} 归一化失败：{proc.stderr.strip()[-400:]}")
 
+        if ffprobe_video_frames(tmp_dst) < 1:
+            raise RuntimeError(f"分镜 {sid} 归一化产物无有效视频帧，拒绝发布")
+
         publish_fn(tmp_dst, dst)
     except BaseException:
         if os.path.exists(tmp_dst):
@@ -332,7 +368,7 @@ def normalize_one(
                 pass
         raise
 
-    return sid, dst, False
+    return sid, dst, False, seg_dur
 
 
 def assemble_manifest(
@@ -396,11 +432,12 @@ def assemble_manifest(
             for s in shots
         ]
         for fut in futs:
-            sid, dst, cached = fut.result()
-            results[sid] = (dst, cached)
+            sid, dst, cached, seg_dur = fut.result()
+            results[sid] = (dst, cached, seg_dur)
 
     norm_files = [results[s["id"]][0] for s in shots]
     cache_hits = sum(1 for s in shots if results[s["id"]][1])
+    expected_total_dur = sum(results[s["id"]][2] for s in shots)
 
     expect_audio = audio_mode != "drop"
     sigs = {ffprobe_stream_signature(p, expect_audio=expect_audio) for p in norm_files}
@@ -430,6 +467,19 @@ def assemble_manifest(
         proc = sp.run(concat_cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"拼接失败：{proc.stderr.strip()[-400:]}")
+
+        # 发布前最终验收：必须含可解码视频帧且视频总时长符合剪辑计划，否则保留上一次有效成片
+        out_frames = ffprobe_video_frames(tmp_out)
+        if out_frames < 1:
+            raise RuntimeError("成片缺少可解码视频帧，拒绝发布并保留旧成片")
+        out_v_dur, _out_a_dur, out_fmt_dur = ffprobe_stream_durations(tmp_out)
+        dur_check = out_v_dur if out_v_dur is not None else out_fmt_dur
+        dur_tol = max(0.25, 0.08 * len(shots))
+        if abs(dur_check - expected_total_dur) > dur_tol:
+            raise RuntimeError(
+                f"成片视频总时长({dur_check:.3f}s)偏离剪辑计划({expected_total_dur:.3f}s，容差 ±{dur_tol:.2f}s)，拒绝发布并保留旧成片"
+            )
+
         os.replace(tmp_out, out_path)
     except BaseException:
         if os.path.exists(tmp_out):
