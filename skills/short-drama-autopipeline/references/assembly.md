@@ -20,7 +20,7 @@
 
 **高能效装配四原则（避免历史 65–97s 串行二次重编码瓶颈）**：
 1. **硬件编码实测探活 + 统一回退**：按 `preflight.py` `[4/6]` 探测结果，macOS 优先用 `h264_videotoolbox`（Linux/Win 优先 `h264_nvenc`/`h264_qsv`）；`parallel_assemble.py` 在 `auto` 模式下会先执行 1 帧真实试编探活，若受限环境初始化失败则整批统一回退软编 `libx264`（并按 worker 封顶 `-threads`），绝不混用编码器；
-2. **并行增量归一化（路径 + 内容哈希防误命中）**：使用内置 `scripts/parallel_assemble.py --manifest timeline.json --out out/final.mp4 [--audio-mode pad|drop]` 并发归一化全部分镜，按源路径 + 源文件完整 SHA-256 + 剪辑参数原子发布缓存（返修单镜时未改动镜头秒级跳过，换片或同大小同时间覆写必定失效）；
+2. **并行增量归一化（内容寻址缓存 + 音画差硬检）**：使用内置 `scripts/parallel_assemble.py --manifest timeline.json --out out/final.mp4 [--audio-mode pad|drop] [--av-mismatch error|trim-audio|pad-audio|keep]` 并发归一化全部分镜，以**源路径 + 源文件 SHA-256 + 全部参数签名**直接命名缓存文件并单次 `os.replace` 原子发布（从结构上杜绝中断错配）；单镜音视频流时长明显不一致（默认差 >0.25s）时直接报出镜号，避免静默停帧或误裁对白；
 3. **混合音轨策略与零重编码流拷贝拼接**：默认 `--audio-mode pad` 自动为无声片段补齐等长立体声静音轨，纯配乐/弃音项目传 `--audio-mode drop` 统一去音；全部归一化分镜统一 `width×height`、`fps`、`pix_fmt=yuv420p`、`video_track_timescale` 后，经 `ffprobe` 硬断言流签名一致直接走 **`-c copy -movflags +faststart`** 毫秒级无损拼接（仅需全片烧录滤镜时传 `--reencode`）；
 4. **独立脚本手写时的尺寸硬断言**：
 

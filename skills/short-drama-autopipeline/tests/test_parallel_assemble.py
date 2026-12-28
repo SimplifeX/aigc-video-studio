@@ -167,6 +167,73 @@ class TestParallelAssemble(unittest.TestCase):
         self.assertFalse(parallel_assemble.ffprobe_has_audio(out_drop))
         self.assertAlmostEqual(r_drop["duration_sec"], 1.0, delta=0.12)
 
+    def test_interrupted_publish_never_corrupts_prior_cache(self):
+        """回归：红片缓存 -> 蓝片发布阶段 I/O 失败 -> 恢复红片，必须输出红片且正常重复运行命中缓存。"""
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe unavailable")
+
+        red = os.path.join(self.tmp, "red2.mp4")
+        blue = os.path.join(self.tmp, "blue2.mp4")
+        _make_clip(red, "red", dur=0.5)
+        _make_clip(blue, "blue", dur=0.5)
+        norm_dir = os.path.join(self.tmp, "norm_crash")
+        out = os.path.join(self.tmp, "out_crash.mp4")
+
+        m_red = {"width": 160, "height": 120, "fps": 24, "audio_rate": 44100, "shots": [{"id": "S1", "input": red, "start": 0.0, "end": 0.4}]}
+        m_blue = {"width": 160, "height": 120, "fps": 24, "audio_rate": 44100, "shots": [{"id": "S1", "input": blue, "start": 0.0, "end": 0.4}]}
+
+        r1 = parallel_assemble.assemble_manifest(m_red, out, norm_dir, encoder_pref="libx264", workers=1)
+        self.assertEqual(r1["cache_hits"], 0)
+
+        def fail_publish(_src: str, _dst: str):
+            raise OSError("simulated crash during publish")
+
+        with self.assertRaises(OSError):
+            parallel_assemble.assemble_manifest(m_blue, out, norm_dir, encoder_pref="libx264", workers=1, publish_fn=fail_publish)
+
+        # 恢复红片输入：命中红片内容寻址缓存且画面必为红色
+        r_recover = parallel_assemble.assemble_manifest(m_red, out, norm_dir, encoder_pref="libx264", workers=1)
+        self.assertEqual(r_recover["cache_hits"], 1)
+        rgb = _first_frame_rgb(out)
+        self.assertGreater(rgb[0], 180)
+        self.assertLess(rgb[2], 50)
+
+    def test_av_duration_mismatch_detected_and_trim_policy(self):
+        """回归：1s 视频配 2s 音频默认报错防停帧，显式 trim-audio 后时长无停帧。"""
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe unavailable")
+
+        bad_clip = os.path.join(self.tmp, "v1_a2.mp4")
+        sp.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=160x120:d=1.0:r=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2.0:sample_rate=44100",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", bad_clip,
+            ],
+            check=True,
+        )
+        ok_clip = os.path.join(self.tmp, "v1_a1.mp4")
+        _make_clip(ok_clip, "blue", dur=1.0, with_audio=True)
+
+        manifest = {
+            "width": 160, "height": 120, "fps": 24, "audio_rate": 44100,
+            "shots": [{"id": "S01", "input": bad_clip}, {"id": "S02", "input": ok_clip}],
+        }
+        with self.assertRaises(ValueError) as ctx:
+            parallel_assemble.assemble_manifest(
+                manifest, os.path.join(self.tmp, "err.mp4"), os.path.join(self.tmp, "n_err"), encoder_pref="libx264", workers=1
+            )
+        self.assertIn("S01", str(ctx.exception))
+
+        out_trim = os.path.join(self.tmp, "trim.mp4")
+        res = parallel_assemble.assemble_manifest(
+            manifest, out_trim, os.path.join(self.tmp, "n_trim"),
+            encoder_pref="libx264", av_mismatch="trim-audio", workers=2,
+        )
+        self.assertAlmostEqual(res["duration_sec"], 2.0, delta=0.15)
+
 
 if __name__ == "__main__":
     unittest.main()

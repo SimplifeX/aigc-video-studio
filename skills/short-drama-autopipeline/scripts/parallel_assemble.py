@@ -4,13 +4,13 @@
 解决历史装配脚本四大工程与算力问题：
   1. 串行逐镜转码 -> ThreadPoolExecutor 并行归一化 + 每进程线程封顶（防多进程抢核）
   2. 软编慢或受限环境硬编初始化失败 -> 枚举 + 1 帧真实试编探活硬件 H.264 编码器，失败则整批统一回退 libx264（不混编）
-  3. 归一化后再次整片重编码 -> 硬断言流签名一致后走 `-c copy` 零重编码拼接（支持 `--audio-mode pad|drop` 统一混合音轨）
-  4. 单镜微调重跑全片 -> 按源路径 + 源文件内容 SHA-256 + 剪辑/目标参数签名原子发布缓存，杜绝同大小同 mtime 误命中
+  3. 归一化后再次整片重编码 -> 硬断言流签名一致后走 `-c copy` 零重编码拼接（支持 `--audio-mode pad|drop` 与 `--av-mismatch` 显式策略）
+  4. 单镜微调重跑全片 -> 采用**内容寻址缓存文件名**（`<id>_norm_<fp>.mp4`）+ 原子 `os.replace` 发布，彻底消除视频与签名文件错配
 
 用法:
   python3 parallel_assemble.py --manifest timeline.json --out out/final.mp4 \
       [--norm-dir build/norm] [--encoder auto|videotoolbox|nvenc|libx264] \
-      [--audio-mode pad|drop] [--workers 0] [--reencode]
+      [--audio-mode pad|drop] [--av-mismatch error|trim-audio|pad-audio|keep] [--workers 0] [--reencode]
 
 manifest JSON 示例:
   {
@@ -126,6 +126,37 @@ def ffprobe_duration(path: str) -> float:
     return float(out)
 
 
+def ffprobe_stream_durations(path: str) -> tuple:
+    """返回 (video_dur_or_None, audio_dur_or_None, format_dur)。"""
+    raw = sp.check_output(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,duration:format=duration",
+            "-of", "json", path,
+        ],
+        text=True,
+    )
+    info = json.loads(raw)
+    v_dur = None
+    a_dur = None
+    for s in info.get("streams") or []:
+        ct = s.get("codec_type")
+        d = s.get("duration")
+        if d in (None, "", "N/A"):
+            continue
+        try:
+            val = float(d)
+        except ValueError:
+            continue
+        if ct == "video" and v_dur is None:
+            v_dur = val
+        elif ct == "audio" and a_dur is None:
+            a_dur = val
+    fmt_raw = (info.get("format") or {}).get("duration")
+    fmt_dur = float(fmt_raw) if fmt_raw not in (None, "", "N/A") else (v_dur or a_dur or 0.0)
+    return v_dur, a_dur, fmt_dur
+
+
 def ffprobe_stream_signature(path: str, expect_audio: bool = True) -> str:
     """返回流的关键归一化签名：WxH|fps|pix_fmt|vcodec（及可选音频流签名）。"""
     v_out = sp.check_output(
@@ -168,8 +199,9 @@ def shot_fingerprint(
     crf: int,
     hw_bitrate: str,
     audio_mode: str,
+    av_mismatch: str,
 ) -> str:
-    """包含源绝对路径、源文件完整内容 SHA-256 及全部归一化参数，杜绝同大小同 mtime 误命中。"""
+    """包含源绝对路径、源文件完整内容 SHA-256 及全部归一化参数，用于内容寻址缓存命名。"""
     payload = {
         "src_path": os.path.abspath(src),
         "src_sha256": file_sha256(src),
@@ -179,24 +211,9 @@ def shot_fingerprint(
         "crf": crf,
         "hw_bitrate": hw_bitrate,
         "audio_mode": audio_mode,
+        "av_mismatch": av_mismatch,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:32]
-
-
-def _atomic_write_text(path: str, text: str) -> None:
-    parent = os.path.dirname(os.path.abspath(path)) or "."
-    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".sig_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        raise
 
 
 def normalize_one(
@@ -208,28 +225,26 @@ def normalize_one(
     crf: int,
     hw_bitrate: str,
     audio_mode: str = "pad",
+    av_mismatch: str = "error",
+    av_tolerance: float = 0.25,
     force: bool = False,
+    publish_fn=os.replace,
 ) -> tuple:
     sid = shot["id"]
     src = shot["input"]
     if not os.path.isfile(src):
         raise FileNotFoundError(f"缺少分镜视频：{src}")
 
-    dst = os.path.join(norm_dir, f"{sid}_norm.mp4")
-    sig_path = os.path.join(norm_dir, f"{sid}_norm.sig")
-    fp = shot_fingerprint(src, shot, target, codec, crf, hw_bitrate, audio_mode)
-
-    if not force and os.path.isfile(dst) and os.path.isfile(sig_path):
-        try:
-            with open(sig_path, "r", encoding="utf-8") as fh:
-                if fh.read().strip() == fp:
-                    return sid, dst, True
-        except OSError:
-            pass
+    fp = shot_fingerprint(src, shot, target, codec, crf, hw_bitrate, audio_mode, av_mismatch)
+    # 以内容签名命名缓存产物：单次原子 os.replace 即发布，从结构上杜绝视频与签名文件错配
+    dst = os.path.join(norm_dir, f"{sid}_norm_{fp[:16]}.mp4")
+    if not force and os.path.isfile(dst) and os.path.getsize(dst) > 0:
+        return sid, dst, True
 
     w, h, fps, ar = int(target["width"]), int(target["height"]), int(target["fps"]), int(target["audio_rate"])
     ss = shot.get("start")
     end = shot.get("end")
+    ss_val = float(ss) if ss is not None else 0.0
     gain_db = float(shot.get("gain_db", 0.0))
     a_extra = (shot.get("audio_extra") or "").strip()
     if a_extra and not a_extra.endswith(","):
@@ -238,12 +253,28 @@ def normalize_one(
     if v_extra and not v_extra.endswith(","):
         v_extra += ","
 
-    has_audio = ffprobe_has_audio(src)
-    if end is not None:
-        seg_dur = max(0.05, float(end) - (float(ss) if ss is not None else 0.0))
-    else:
-        seg_dur = max(0.05, ffprobe_duration(src) - (float(ss) if ss is not None else 0.0))
+    v_raw, a_raw, fmt_dur = ffprobe_stream_durations(src)
+    has_audio = a_raw is not None or ffprobe_has_audio(src)
+    v_avail = max(0.0, (v_raw if v_raw is not None else fmt_dur) - ss_val)
+    a_avail = max(0.0, (a_raw if a_raw is not None else fmt_dur) - ss_val) if has_audio else 0.0
 
+    if end is not None:
+        req_dur = max(0.05, float(end) - ss_val)
+        v_eff = min(v_avail, req_dur)
+        a_eff = min(a_avail, req_dur) if has_audio else 0.0
+    else:
+        v_eff = max(0.05, v_avail)
+        a_eff = a_avail if has_audio else 0.0
+
+    # 音画时长明显不一致检测（防止拼接切点静默停帧或自动截掉对白）
+    av_delta = abs(v_eff - a_eff) if (audio_mode == "pad" and has_audio) else 0.0
+    if audio_mode == "pad" and has_audio and av_delta > av_tolerance and av_mismatch == "error":
+        raise ValueError(
+            f"分镜 {sid} 音视频时长不一致（视频={v_eff:.3f}s，音频={a_eff:.3f}s，差值={av_delta:.3f}s > {av_tolerance:.2f}s），"
+            "直接拼接会在切点停帧。请显式指定 --av-mismatch trim-audio（按视频裁音）/ pad-audio（短音频补静音）/ keep（保留原轨）。"
+        )
+
+    seg_dur = v_eff if end is None else max(0.05, float(end) - ss_val)
     vf = (
         f"{v_extra}scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=increase,"
         f"crop={w}:{h},setsar=1,fps={fps}"
@@ -254,11 +285,10 @@ def normalize_one(
     try:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         if ss is not None:
-            cmd += ["-ss", f"{float(ss):.3f}"]
+            cmd += ["-ss", f"{ss_val:.3f}"]
         cmd += ["-i", src]
 
         if audio_mode == "pad" and not has_audio:
-            # 为无声片段自动补齐等长立体声静音轨，确保与有声片段无损拼接
             cmd += [
                 "-f", "lavfi", "-t", f"{seg_dur:.3f}",
                 "-i", f"anullsrc=channel_layout=stereo:sample_rate={ar}",
@@ -273,12 +303,18 @@ def normalize_one(
         if audio_mode == "drop":
             cmd += ["-an"]
         elif has_audio:
-            af = (
-                f"{a_extra}volume={gain_db:+.1f}dB,"
-                f"alimiter=limit=0.95:level=false:attack=5:release=50,"
-                f"aresample={ar},aformat=channel_layouts=stereo"
-            )
-            cmd += ["-map", "0:a:0", "-af", af, "-c:a", "aac", "-b:a", "192k", "-ar", str(ar), "-ac", "2"]
+            af_parts = [
+                f"{a_extra}volume={gain_db:+.1f}dB",
+                "alimiter=limit=0.95:level=false:attack=5:release=50",
+                f"aresample={ar}",
+                "aformat=channel_layouts=stereo",
+            ]
+            if av_mismatch == "pad-audio" and a_eff < v_eff:
+                af_parts.append("apad")
+                af_parts.append(f"atrim=0:{v_eff:.3f}")
+            elif av_mismatch == "trim-audio" and a_eff > v_eff:
+                af_parts.append(f"atrim=0:{v_eff:.3f}")
+            cmd += ["-map", "0:a:0", "-af", ",".join(af_parts), "-c:a", "aac", "-b:a", "192k", "-ar", str(ar), "-ac", "2"]
         else:
             cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", str(ar), "-ac", "2", "-shortest"]
 
@@ -287,8 +323,7 @@ def normalize_one(
         if proc.returncode != 0:
             raise RuntimeError(f"分镜 {sid} 归一化失败：{proc.stderr.strip()[-400:]}")
 
-        os.replace(tmp_dst, dst)
-        _atomic_write_text(sig_path, fp + "\n")
+        publish_fn(tmp_dst, dst)
     except BaseException:
         if os.path.exists(tmp_dst):
             try:
@@ -306,18 +341,20 @@ def assemble_manifest(
     norm_dir: str,
     encoder_pref: str = "auto",
     audio_mode: str = "pad",
+    av_mismatch: str = "error",
+    av_tolerance: float = 0.25,
     workers: int = 0,
     crf: int = 17,
     hw_bitrate: str = "10M",
     force: bool = False,
     reencode: bool = False,
     probe_fn=probe_encoder_usable,
+    publish_fn=os.replace,
 ) -> dict:
     shots = manifest.get("shots") or []
     if not shots:
         raise ValueError("manifest.shots 为空")
 
-    # 拒绝重复镜号，防止并发写入与缓存文件互相覆盖
     seen_ids = set()
     for s in shots:
         sid = str(s.get("id") or "").strip()
@@ -329,6 +366,8 @@ def assemble_manifest(
 
     if audio_mode not in ("pad", "drop"):
         raise ValueError(f"无效 audio_mode：{audio_mode}（仅支持 pad 或 drop）")
+    if av_mismatch not in ("error", "trim-audio", "pad-audio", "keep"):
+        raise ValueError(f"无效 av_mismatch：{av_mismatch}（仅支持 error/trim-audio/pad-audio/keep）")
 
     target = {
         "width": int(manifest.get("width", 1080)),
@@ -350,7 +389,9 @@ def assemble_manifest(
     with ThreadPoolExecutor(max_workers=n_workers) as ex:
         futs = [
             ex.submit(
-                normalize_one, s, norm_dir, target, codec, threads_per_worker, crf, hw_bitrate, audio_mode, force
+                normalize_one,
+                s, norm_dir, target, codec, threads_per_worker, crf, hw_bitrate,
+                audio_mode, av_mismatch, av_tolerance, force, publish_fn,
             )
             for s in shots
         ]
@@ -402,6 +443,7 @@ def assemble_manifest(
         "out": out_path,
         "encoder": codec,
         "audio_mode": audio_mode,
+        "av_mismatch": av_mismatch,
         "workers": n_workers,
         "total_shots": len(shots),
         "cache_hits": cache_hits,
@@ -418,6 +460,12 @@ def main():
     ap.add_argument("--norm-dir", default="build/norm", help="归一化分镜缓存目录")
     ap.add_argument("--encoder", default="auto", choices=["auto", "videotoolbox", "nvenc", "qsv", "vaapi", "libx264"], help="视频编码器")
     ap.add_argument("--audio-mode", default="pad", choices=["pad", "drop"], help="音轨策略：pad（无声镜补静音轨，默认）/ drop（全片统一弃音）")
+    ap.add_argument(
+        "--av-mismatch",
+        default="error",
+        choices=["error", "trim-audio", "pad-audio", "keep"],
+        help="单镜音画时长明显不一致时的处理策略（默认 error 报错防停帧或误裁对白）",
+    )
     ap.add_argument("--workers", type=int, default=0, help="并行归一化进程数（默认自动）")
     ap.add_argument("--crf", type=int, default=17, help="软编 CRF（默认 17）")
     ap.add_argument("--hw-bitrate", default="10M", help="硬编目标码率（默认 10M）")
@@ -433,6 +481,7 @@ def main():
         norm_dir=args.norm_dir,
         encoder_pref=args.encoder,
         audio_mode=args.audio_mode,
+        av_mismatch=args.av_mismatch,
         workers=args.workers,
         crf=args.crf,
         hw_bitrate=args.hw_bitrate,
