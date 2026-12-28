@@ -65,14 +65,15 @@ python3 scripts/check_durations.py --base <mv-studio-dir> \
 
 历史多项目渲染表明，全片 1080p 渲染常耗时 215–353 秒；若缺省 `--hardware-acceleration` 与 `--concurrency`，或在 16GB 统一内存主机上多 Agent 同时全并发开跑，极易引发内存抖动与重复算力浪费。请按以下规程执行：
 
-1. **双档位渲染（审片草稿 ≠ 终版成片）**：
-   - **草稿/高潮段/单镜返修验证（提速 2–3×）**：使用 `--scale=0.67 --crf=22 --x264-preset=veryfast --image-format=jpeg --jpeg-quality=85 --hardware-acceleration=if-possible`；
-   - **定版交付（1080p）**：使用 `--codec=h264 --crf=18 --pixel-format=yuv420p --hardware-acceleration=if-possible --image-format=jpeg --jpeg-quality=95 --audio-bitrate=320k`（仅当合成需要透明通道时保留 PNG 中间帧）。
+1. **双档位渲染（审片草稿 ≠ 终版成片；硬编禁用 `--crf`）**：
+   - 按 Remotion 官方规范，同时传 `--crf` 与 `--hardware-acceleration=if-possible` 会静默回退到软编；**硬件加速模式必须使用 `--video-bitrate`（不传 `--crf`）**，仅在回退软编（`--hardware-acceleration=disable`）时使用 `--crf`：
+   - **草稿/高潮段/单镜返修验证（提速 2–3×）**：`--hardware-acceleration=if-possible --video-bitrate=3M --scale=0.5 --image-format=jpeg --jpeg-quality=85 --audio-bitrate=192k`（软编模式改用 `--hardware-acceleration=disable --crf=22 --x264-preset=veryfast`）；
+   - **定版交付（1080p）**：`--codec=h264 --pixel-format=yuv420p --hardware-acceleration=if-possible --video-bitrate=10M --image-format=jpeg --jpeg-quality=95 --audio-bitrate=320k`（仅当合成需要透明通道时保留 PNG 中间帧；软编兜底改用 `--hardware-acceleration=disable --crf=18`）。
 2. **内存感知并发预算（支持多 Agent 并行）**：
    - 公式：`concurrency = min(6, floor((RAM_GB - 4) / 3 / parallel_agents), floor(CPU_CORES * 0.5 / parallel_agents))`；
    - 以 16GB / 10 核主机为例：单任务设 `--concurrency=4`，双 Agent 并行渲染时各降为 `--concurrency=2`；可直接由脚本自动计算：
      ```bash
-     FLAGS=$(python3 scripts/check_durations.py --recommend-flags --profile final --parallel-agents 1)
+     FLAGS=$(python3 scripts/check_durations.py --recommend-flags --profile final --encoder hardware --parallel-agents 1)
      npx remotion render src/index.ts FullMV out/full.mp4 $FLAGS
      ```
 3. **多 MV 工程共享 `node_modules`（省去重复装包与 Chromium 冗余）**：

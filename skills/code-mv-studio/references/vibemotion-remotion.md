@@ -49,7 +49,8 @@
 1. 编码完先用 `npx tsc --noEmit` 保证零 TypeScript 报错；
 2. 抽取 8–16 张关键帧拼总览图（使用 `--scale=0.5 --image-format=jpeg --muted` 秒级出图），人工检查：① 空间场景是否交替充分；② 主字是否被遮挡或出框；③ 敏感字是否已视觉降权；
 3. **双档位硬件加速渲染与内存并发控制**：
-   - 调试动效/卡点样片阶段一律走草稿档（`--scale=0.67 --crf=22 --x264-preset=veryfast --image-format=jpeg --hardware-acceleration=if-possible`），避免每次微调都跑满 1080p60 重压缩；
-   - 终版成片（`1920×1080 @ 60fps`）统一启用 `--hardware-acceleration=if-possible --image-format=jpeg --jpeg-quality=95 --crf=18`，并按内存限制显式指定 `--concurrency`（16GB 主机单任务 `--concurrency=4`，多 Agent 并行时降至 `--concurrency=2`），防止 Chromium 渲染进程吃满统一内存触发 swap；
+   - 按 Remotion 官方规范，开启 `--hardware-acceleration=if-possible` 时必须改用 `--video-bitrate`（严禁同时传 `--crf`，否则回退软件编码）；
+   - 调试动效/卡点样片阶段一律走草稿档（`--hardware-acceleration=if-possible --video-bitrate=3M --scale=0.5 --image-format=jpeg`；软编则用 `--hardware-acceleration=disable --crf=22 --x264-preset=veryfast`），避免每次微调都跑满 1080p60 重压缩；
+   - 终版成片（`1920×1080 @ 60fps`）统一启用 `--hardware-acceleration=if-possible --video-bitrate=10M --image-format=jpeg --jpeg-quality=95`（软编兜底用 `--hardware-acceleration=disable --crf=18`），并按内存限制显式指定 `--concurrency`（16GB 主机单任务 `--concurrency=4`，多 Agent 并行时降至 `--concurrency=2`），防止 Chromium 渲染进程吃满统一内存触发 swap；
    - 同工作区创建多套风格对照工程（如 StyleA / StyleB / StyleC）时，优先软链复用基座 `node_modules` 或共享 `pnpm` store，避免重复 `npm install` 与多份 headless-shell 占盘；
 4. 渲染完整 `1920×1080 @ 60fps` 成片后，必须**带声音逐段回看**核验字级起音与鼓点对齐，再交付至 `~/Movies/AIGC/`。
