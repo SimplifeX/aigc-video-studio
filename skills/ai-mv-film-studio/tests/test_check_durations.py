@@ -131,6 +131,45 @@ class TestCheckDurations(unittest.TestCase):
         self.assertIn("--crf=18", sw_final)
         self.assertFalse(any(f.startswith("--video-bitrate") for f in sw_final))
 
+    def test_nested_style_object_expression_and_invalid_range_rejected(self):
+        """回归：含嵌套 style:{x:1} 的缺片镜头不得漏检；end:1+1 表达式必须报错；非正区间/非正倍速必须拒绝。"""
+        # 1. 含嵌套对象 style:{x:1} 的第二镜缺失文件，必须检出 MISSING
+        ts_nested = os.path.join(self.tmp, "src", "data", "nested.ts")
+        with open(ts_nested, "w", encoding="utf-8") as fh:
+            fh.write(
+                "const shots = [\n"
+                "  {id:'s1',video:'videos/s01.mp4',start:0,end:1},\n"
+                "  {id:'s2',video:'videos/missing.mp4',start:0,end:1,style:{x:1}}\n"
+                "];\n"
+            )
+        shots, errs = check_durations.parse_shots(self.tmp, ["src/data/nested.ts"], explicit_files=True)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(shots), 2)
+        issues, _ = check_durations.check_shots(shots, workers=2, probe_fn=lambda _p: 2.0)
+        self.assertEqual(len(issues), 1)
+        self.assertIn("MISSING", issues[0])
+        self.assertIn("s2", issues[0])
+
+        # 2. 表达式 end:1+1 必须报错 UNPARSEABLE_EXPR（绝不误读为 1）
+        ts_expr = os.path.join(self.tmp, "src", "data", "expr.ts")
+        with open(ts_expr, "w", encoding="utf-8") as fh:
+            fh.write("const shots = [{id:'s2',video:'videos/s01.mp4',start:0,end:1+1}];\n")
+        _s2, errs2 = check_durations.parse_shots(self.tmp, ["src/data/expr.ts"], explicit_files=True)
+        self.assertTrue(any("UNPARSEABLE_EXPR" in e for e in errs2), f"应报表达式错: {errs2}")
+
+        # 3. 非正区间与非正倍速在 manifest 与 TS 下均拒绝
+        bad_manifest = os.path.join(self.tmp, "bad_range.json")
+        with open(bad_manifest, "w", encoding="utf-8") as fh:
+            json.dump({
+                "shots": [
+                    {"id": "r1", "video": "videos/s01.mp4", "start": 3, "end": 2},
+                    {"id": "r2", "video": "videos/s01.mp4", "start": 0, "end": 2, "playbackRate": 0},
+                ]
+            }, fh)
+        _s3, errs3 = check_durations.parse_manifest(self.tmp, bad_manifest)
+        self.assertTrue(any("INVALID_RANGE" in e for e in errs3))
+        self.assertTrue(any("INVALID_RATE" in e for e in errs3))
+
 
 if __name__ == "__main__":
     unittest.main()

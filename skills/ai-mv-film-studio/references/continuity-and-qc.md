@@ -54,9 +54,13 @@ PY
 
 ## 四、全片渲染前「起播点 + 倍速」并行零越界体检与高能效渲染
 
-在启动 7000+ 帧全片渲染前，直接运行内置并行体检脚本（多线程去重 `ffprobe`，70 镜 `<0.3s` 完成），确保 **0 镜提前播完定格**（`TOTAL_DURATION_ISSUES=0`）：
+在启动 7000+ 帧全片渲染前，直接运行内置并行体检脚本（多线程去重 `ffprobe` 测视频流 `v:0` 真实可播放时长，70 镜 `<0.3s` 完成），确保 **0 镜提前播完定格**（`TOTAL_DURATION_ISSUES=0`）。**正式验收推荐优先传 `--manifest`** 使用工程导出的结构化 JSON 清单；源码扫描模式遇动态表达式（如 `end: 1+1`）将直接报错拦截防漏检：
 
 ```bash
+# 推荐：正式验收使用工程导出的完整结构化清单
+python3 scripts/check_durations.py --base <mv-studio-dir> --manifest shots.json
+
+# 轻量辅助：直接扫描纯字面量 TS/TSX 分镜数组
 python3 scripts/check_durations.py --base <mv-studio-dir> \
   --files src/components/FullMV.tsx,src/components/BridgeCut.tsx,src/data/shots.ts
 ```
@@ -71,10 +75,15 @@ python3 scripts/check_durations.py --base <mv-studio-dir> \
    - **定版交付（1080p）**：`--codec=h264 --pixel-format=yuv420p --hardware-acceleration=if-possible --video-bitrate=10M --image-format=jpeg --jpeg-quality=95 --audio-bitrate=320k`（仅当合成需要透明通道时保留 PNG 中间帧；软编兜底改用 `--hardware-acceleration=disable --crf=18`）。
 2. **内存感知并发预算（支持多 Agent 并行）**：
    - 公式：`concurrency = min(6, floor((RAM_GB - 4) / 3 / parallel_agents), floor(CPU_CORES * 0.5 / parallel_agents))`；
-   - 以 16GB / 10 核主机为例：单任务设 `--concurrency=4`，双 Agent 并行渲染时各降为 `--concurrency=2`；可直接由脚本自动计算：
+   - 以 16GB / 10 核主机为例：单任务设 `--concurrency=4`，双 Agent 并行渲染时各降为 `--concurrency=2`；可直接由脚本生成参数数组传入（注意 macOS 默认 `zsh` 不会对 `$FLAGS` 自动拆词，请使用数组传递）：
      ```bash
-     FLAGS=$(python3 scripts/check_durations.py --recommend-flags --profile final --encoder hardware --parallel-agents 1)
-     npx remotion render src/index.ts FullMV out/full.mp4 $FLAGS
+     # macOS zsh：
+     IFS=' ' read -r -A FLAGS <<< "$(python3 scripts/check_durations.py --recommend-flags --profile final --encoder hardware --parallel-agents 1)"
+     npx remotion render src/index.ts FullMV out/full.mp4 "${FLAGS[@]}"
+
+     # Linux/macOS bash：
+     IFS=' ' read -r -a FLAGS <<< "$(python3 scripts/check_durations.py --recommend-flags --profile final --encoder hardware --parallel-agents 1)"
+     npx remotion render src/index.ts FullMV out/full.mp4 "${FLAGS[@]}"
      ```
 3. **多 MV 工程共享 `node_modules`（省去重复装包与 Chromium 冗余）**：
    - 在同一工作区并行制作多支 MV 时，优先使用共享 `pnpm` store 或将新工程 `node_modules` 软链到已初始化的基座工程（`ln -sfn ../<base-mv>/node_modules ./node_modules`），实现秒级初始化并减少数百 MB 磁盘与缓存占用。

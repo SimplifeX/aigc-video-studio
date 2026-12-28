@@ -23,14 +23,185 @@ import re
 import subprocess as sp
 import sys
 
-# 匹配对象字面量（允许包含 id/video 键，单双引号均可）
-OBJ_BLOCK_RE = re.compile(r"\{[^{}]*\}", re.S)
-ID_RE = re.compile(r"""\bid\s*:\s*['"`]([^'"`]+)['"`]""")
-VIDEO_RE = re.compile(r"""\bvideo\s*:\s*['"`]([^'"`]+)['"`]""")
-START_RE = re.compile(r"""\bstart\s*:\s*([0-9]+(?:\.[0-9]+)?)""")
-END_RE = re.compile(r"""\bend\s*:\s*([0-9]+(?:\.[0-9]+)?)""")
-RATE_RE = re.compile(r"""\bplaybackRate\s*:\s*([0-9]+(?:\.[0-9]+)?)""")
-START_FROM_RE = re.compile(r"""\bstartFromSec\s*:\s*([0-9]+(?:\.[0-9]+)?)""")
+STRICT_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+STRICT_STR_RE = re.compile(r"""^(['"`])((?:\\.|(?!\1).)*)\1$""", re.S)
+
+
+def _strip_js_comments(text: str) -> str:
+    """移除 JS/TS 单行与多行注释，同时保留引号字符串内容。"""
+    out = []
+    i, n = 0, len(text)
+    in_str = None
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _iter_js_object_literals(text: str):
+    """按花括号深度扫描 JS/TS 对象字面量（支持内部嵌套 style:{...} 等子对象）。"""
+    cleaned = _strip_js_comments(text)
+    i, n = 0, len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch in ("'", '"', "`"):
+            q = ch
+            i += 1
+            while i < n:
+                if cleaned[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if cleaned[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            start = i
+            depth = 1
+            i += 1
+            in_str = None
+            while i < n and depth > 0:
+                c = cleaned[i]
+                if in_str:
+                    if c == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if c == in_str:
+                        in_str = None
+                else:
+                    if c in ("'", '"', "`"):
+                        in_str = c
+                    elif c == "{":
+                        depth += 1
+                    elif c == "}":
+                        depth -= 1
+                i += 1
+            if depth == 0:
+                obj_txt = cleaned[start:i]
+                yield obj_txt
+                # 若外层对象内部还包含数组/子对象，继续递归扫描内部以便找到嵌套定义中的分镜对象
+                if "video" in obj_txt:
+                    inner = obj_txt[1:-1]
+                    if "{" in inner and re.search(r"\bvideo\s*:", inner):
+                        # 仅当当前顶层本身不含顶层 video 键时才继续深入子对象
+                        top_props = _parse_top_level_props(inner)
+                        if "video" not in top_props:
+                            yield from _iter_js_object_literals(inner)
+            continue
+        i += 1
+
+
+def _parse_top_level_props(inner: str) -> dict:
+    """拆分对象字面量顶层 key: value 对（忽略嵌套 {}/[]/() 内的逗号与冒号）。"""
+    props = {}
+    parts = []
+    cur = []
+    depth_b = depth_p = depth_k = 0
+    in_str = None
+    i, n = 0, len(inner)
+    while i < n:
+        c = inner[i]
+        if in_str:
+            cur.append(c)
+            if c == "\\" and i + 1 < n:
+                cur.append(inner[i + 1])
+                i += 2
+                continue
+            if c == in_str:
+                in_str = None
+            i += 1
+            continue
+        if c in ("'", '"', "`"):
+            in_str = c
+            cur.append(c)
+        elif c == "{":
+            depth_b += 1
+            cur.append(c)
+        elif c == "}":
+            depth_b = max(0, depth_b - 1)
+            cur.append(c)
+        elif c == "[":
+            depth_k += 1
+            cur.append(c)
+        elif c == "]":
+            depth_k = max(0, depth_k - 1)
+            cur.append(c)
+        elif c == "(":
+            depth_p += 1
+            cur.append(c)
+        elif c == ")":
+            depth_p = max(0, depth_p - 1)
+            cur.append(c)
+        elif c == "," and depth_b == 0 and depth_k == 0 and depth_p == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    if cur:
+        tail = "".join(cur).strip()
+        if tail:
+            parts.append(tail)
+
+    for part in parts:
+        # 仅在顶层找第一个冒号
+        colon_idx = -1
+        in_s = None
+        for idx, ch in enumerate(part):
+            if in_s:
+                if ch == "\\" and idx + 1 < len(part):
+                    continue
+                if ch == in_s:
+                    in_s = None
+            elif ch in ("'", '"', "`"):
+                in_s = ch
+            elif ch == ":":
+                colon_idx = idx
+                break
+        if colon_idx <= 0:
+            continue
+        raw_k = part[:colon_idx].strip().strip("'\"")
+        raw_v = part[colon_idx + 1:].strip()
+        if raw_k:
+            props[raw_k] = raw_v
+    return props
+
+
+def _validate_shot_timing(source_label: str, sid: str, start: float, end: float, rate: float, sf: float):
+    """校验时间区间与倍速合法性：end > start、playbackRate > 0、startFromSec >= 0。"""
+    if end <= start:
+        return f"INVALID_RANGE {source_label} {sid}: end({end}) 必须大于 start({start})"
+    if rate <= 0:
+        return f"INVALID_RATE {source_label} {sid}: playbackRate({rate}) 必须大于 0"
+    if sf < 0:
+        return f"INVALID_START_FROM {source_label} {sid}: startFromSec({sf}) 不能为负"
+    return None
 
 
 def detect_host_resources() -> tuple:
@@ -142,16 +313,38 @@ def parse_manifest(base_dir: str, manifest_path: str) -> tuple:
         if not sid or not vid or start is None or end is None:
             errors.append(f"INCOMPLETE_SHOT {manifest_path}#{idx}: 缺少 id/video/start/end 必填字段")
             continue
-        rate = float(item.get("playbackRate", 1.0))
-        sf = float(item.get("startFromSec", 0.0))
-        need = sf + (float(end) - float(start)) * rate
+        try:
+            start_f = float(start)
+            end_f = float(end)
+            rate_f = float(item.get("playbackRate", 1.0))
+            sf_f = float(item.get("startFromSec", 0.0))
+        except (TypeError, ValueError):
+            errors.append(f"INVALID_NUMBER {manifest_path} {sid}: start/end/playbackRate/startFromSec 必须为数值")
+            continue
+        timing_err = _validate_shot_timing(manifest_path, str(sid), start_f, end_f, rate_f, sf_f)
+        if timing_err:
+            errors.append(timing_err)
+            continue
+        need = sf_f + (end_f - start_f) * rate_f
         vp = vid if os.path.isabs(vid) else os.path.join(base_dir, "public", str(vid).lstrip("/"))
         shots.append({"file": manifest_path, "id": str(sid), "video": str(vid), "path": vp, "need": need})
     return shots, errors
 
 
+def _parse_literal_str(raw_val: str):
+    m = STRICT_STR_RE.match(raw_val.strip())
+    return m.group(2) if m else None
+
+
+def _parse_literal_num(raw_val: str):
+    s = raw_val.strip()
+    if not STRICT_NUM_RE.match(s):
+        return None
+    return float(s)
+
+
 def parse_shots(base_dir: str, rel_files: list, explicit_files: bool = False) -> tuple:
-    """解析 Remotion TS/TSX 文件中的所有分镜条目（兼容单/双引号），返回 (shots, parse_errors)。"""
+    """解析 Remotion TS/TSX 文件中的分镜对象（支持嵌套子对象；遇动态表达式直接报错引导改用 --manifest）。"""
     shots = []
     errors = []
     for rel in rel_files:
@@ -162,28 +355,58 @@ def parse_shots(base_dir: str, rel_files: list, explicit_files: bool = False) ->
             continue
         with open(fp, "r", encoding="utf-8") as fh:
             txt = fh.read()
-        for m in OBJ_BLOCK_RE.finditer(txt):
-            body = m.group(0)
-            vm = VIDEO_RE.search(body)
-            if not vm:
+        for obj_txt in _iter_js_object_literals(txt):
+            props = _parse_top_level_props(obj_txt[1:-1])
+            if "video" not in props:
                 continue
-            idm = ID_RE.search(body)
-            sm = START_RE.search(body)
-            em = END_RE.search(body)
-            if not (idm and sm and em):
-                sid_hint = idm.group(1) if idm else vm.group(1)
-                errors.append(f"INCOMPLETE_SHOT {rel} {sid_hint}: 含有 video 字段但缺少 id/start/end")
+            vid = _parse_literal_str(props["video"])
+            if vid is None:
+                errors.append(
+                    f"UNPARSEABLE_EXPR {rel}: video={props['video']} 含非字面量表达式，请改用 --manifest 传入工程导出清单"
+                )
                 continue
-            rm = RATE_RE.search(body)
-            sfm = START_FROM_RE.search(body)
-            rate = float(rm.group(1)) if rm else 1.0
-            sf = float(sfm.group(1)) if sfm else 0.0
-            need = sf + (float(em.group(1)) - float(sm.group(1))) * rate
-            vp = os.path.join(base_dir, "public", vm.group(1).lstrip("/"))
+            sid = _parse_literal_str(props["id"]) if "id" in props else None
+            if not sid or "start" not in props or "end" not in props:
+                errors.append(f"INCOMPLETE_SHOT {rel} {sid or vid}: 含有 video 字段但缺少合法字面量 id/start/end")
+                continue
+
+            start_f = _parse_literal_num(props["start"])
+            end_f = _parse_literal_num(props["end"])
+            if start_f is None or end_f is None:
+                errors.append(
+                    f"UNPARSEABLE_EXPR {rel} {sid}: start={props['start']} / end={props['end']} 含表达式或变量，请改用 --manifest"
+                )
+                continue
+
+            rate_f = 1.0
+            if "playbackRate" in props:
+                rate_f = _parse_literal_num(props["playbackRate"])
+                if rate_f is None:
+                    errors.append(
+                        f"UNPARSEABLE_EXPR {rel} {sid}: playbackRate={props['playbackRate']} 含表达式或变量，请改用 --manifest"
+                    )
+                    continue
+
+            sf_f = 0.0
+            if "startFromSec" in props:
+                sf_f = _parse_literal_num(props["startFromSec"])
+                if sf_f is None:
+                    errors.append(
+                        f"UNPARSEABLE_EXPR {rel} {sid}: startFromSec={props['startFromSec']} 含表达式或变量，请改用 --manifest"
+                    )
+                    continue
+
+            timing_err = _validate_shot_timing(rel, sid, start_f, end_f, rate_f, sf_f)
+            if timing_err:
+                errors.append(timing_err)
+                continue
+
+            need = sf_f + (end_f - start_f) * rate_f
+            vp = os.path.join(base_dir, "public", vid.lstrip("/"))
             shots.append({
                 "file": rel,
-                "id": idm.group(1),
-                "video": vm.group(1),
+                "id": sid,
+                "video": vid,
                 "path": vp,
                 "need": need,
             })
