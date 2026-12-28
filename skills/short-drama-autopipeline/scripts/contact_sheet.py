@@ -60,6 +60,17 @@ def fit_label(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> str
     return (out or text[:1]) + ellipsis
 
 
+MAX_WORKERS = 8
+DEFAULT_AUTO_WORKERS = 2
+
+
+def probe_tile_height(path: str, cell_w: int) -> int:
+    """仅读取图片头尺寸（不解码像素）以计算单格高度，避免一次性把所有缩略图囤在内存中。"""
+    with Image.open(path) as im:
+        w0, h0 = im.size
+    return max(1, int(cell_w * h0 / w0))
+
+
 def load_tile(path: str, cell_w: int):
     """解码并缩放到单格尺寸；对 JPEG 启用 DCT draft 降采样以大幅降低峰值内存与 CPU，并及时关闭句柄。"""
     with Image.open(path) as im:
@@ -74,6 +85,20 @@ def load_tile(path: str, cell_w: int):
         return tile, cell_w, h
 
 
+def resolve_workers(requested: int, file_count: int) -> int:
+    """解析并发线程数：默认 2 线程兼顾速度与峰值内存，显式传参同样受 MAX_WORKERS(8) 封顶。"""
+    if requested < 0:
+        raise SystemExit(f"错误：--workers 不能为负（当前：{requested}）")
+    if requested == 0:
+        n = min(DEFAULT_AUTO_WORKERS, max(1, os.cpu_count() or 1))
+    else:
+        n = requested
+        if n > MAX_WORKERS:
+            print(f"提示：--workers={n} 超出上限 {MAX_WORKERS}，已自动封顶为 {MAX_WORKERS}。", file=sys.stderr)
+            n = MAX_WORKERS
+    return max(1, min(n, max(1, file_count)))
+
+
 def main():
     ap = argparse.ArgumentParser(description="拼接分镜验收联系表")
     ap.add_argument("--dir", help="图片目录")
@@ -86,7 +111,12 @@ def main():
     ap.add_argument("--font-size", type=int, default=14, help="标签字号（像素）")
     ap.add_argument("--out", required=True, help="输出图片路径")
     ap.add_argument("--quality", type=int, default=85, help="JPEG/WEBP 压缩质量（PNG 忽略）")
-    ap.add_argument("--workers", type=int, default=0, help="并发解码/缩放线程数（默认自动，最多 8）")
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help=f"并发解码/缩放线程数（0 表示默认 {DEFAULT_AUTO_WORKERS} 线程控内存，显式传参上限 {MAX_WORKERS}）",
+    )
     args = ap.parse_args()
 
     if args.cols < 1:
@@ -121,26 +151,21 @@ def main():
             file=sys.stderr,
         )
 
-    n_workers = args.workers if args.workers > 0 else min(8, max(1, os.cpu_count() or 4), len(files))
-    if n_workers <= 1 or len(files) == 1:
-        decoded = [load_tile(f, args.cell_w) for f in files]
-    else:
-        with ThreadPoolExecutor(max_workers=n_workers) as ex:
-            decoded = list(ex.map(lambda p: load_tile(p, args.cell_w), files))
+    n_workers = resolve_workers(args.workers, len(files))
 
-    cells = [(tile, lab, w, h) for (tile, w, h), lab in zip(decoded, labels)]
-    ch = max(c[3] for c in cells)
-    rows = (len(cells) + args.cols - 1) // args.cols
+    # 1. 仅读文件头探测最大格高并预分配画布，随后分批流式解码拼贴并即时释放缩略图
+    ch = max(probe_tile_height(f, args.cell_w) for f in files)
+    rows = (len(files) + args.cols - 1) // args.cols
     sheet = Image.new("RGB", (args.cell_w * args.cols, ch * rows), "black")
     draw = ImageDraw.Draw(sheet)
     font = load_font(args.font, args.font_size)
     pad_x, pad_y = 6, 4
 
-    for i, (im, lab, w, h) in enumerate(cells):
-        r, c = divmod(i, args.cols)
+    def _paste_one(idx: int, tile: Image.Image, lab: str, w: int):
+        r, c = divmod(idx, args.cols)
         x0, y0 = c * w, r * ch
-        sheet.paste(im, (x0, y0))
-        im.close()
+        sheet.paste(tile, (x0, y0))
+        tile.close()
         fitted = fit_label(draw, lab, font, max_width=max(20, w - pad_x * 2))
         bbox = draw.textbbox((0, 0), fitted, font=font)
         tw = int(bbox[2] - bbox[0])
@@ -149,6 +174,21 @@ def main():
         box_h = th + pad_y * 2 + 2
         draw.rectangle([x0, y0, x0 + box_w, y0 + box_h], fill="black")
         draw.text((x0 + pad_x, y0 + pad_y - bbox[1]), fitted, fill="yellow", font=font)
+
+    if n_workers <= 1 or len(files) == 1:
+        for i, (f, lab) in enumerate(zip(files, labels)):
+            tile, w, _h = load_tile(f, args.cell_w)
+            _paste_one(i, tile, lab, w)
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            # 每次仅在内存中并发驻留最多 n_workers 张在解码/待拼贴图片
+            for batch_start in range(0, len(files), n_workers):
+                batch_files = files[batch_start:batch_start + n_workers]
+                batch_labels = labels[batch_start:batch_start + n_workers]
+                futs = [ex.submit(load_tile, f, args.cell_w) for f in batch_files]
+                for offset, (fut, lab) in enumerate(zip(futs, batch_labels)):
+                    tile, w, _h = fut.result()
+                    _paste_one(batch_start + offset, tile, lab, w)
 
     out_dir = os.path.dirname(os.path.abspath(args.out))
     if out_dir:
@@ -159,7 +199,7 @@ def main():
         sheet.save(args.out, quality=args.quality)
     else:
         sheet.save(args.out)
-    print(f"{len(cells)} 格 -> {args.out}")
+    print(f"{len(files)} 格 -> {args.out}")
 
 
 if __name__ == "__main__":

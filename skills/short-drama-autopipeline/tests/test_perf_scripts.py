@@ -75,6 +75,24 @@ class TestPerfScripts(unittest.TestCase):
             self.assertEqual(im.size[0], 960)
             self.assertGreater(im.size[1], 0)
 
+        # 显式传入超出上限的 --workers 必须封顶并提示
+        out_cap = os.path.join(self.tmp, "grid_cap.jpg")
+        res_cap = sp.run(
+            [
+                sys.executable,
+                os.path.join(SCRIPTS_DIR, "contact_sheet.py"),
+                "--files", ",".join(imgs),
+                "--cols", "4",
+                "--cell-w", "240",
+                "--workers", "32",
+                "--out", out_cap,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_cap.returncode, 0, res_cap.stderr)
+        self.assertIn("已自动封顶为 8", res_cap.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
