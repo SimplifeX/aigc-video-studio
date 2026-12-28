@@ -70,9 +70,17 @@ def check_no_personal_paths():
 
 
 def check_unit_tests():
-    test_dir = os.path.join(SKILLS_DIR, "short-drama-autopipeline", "tests")
-    sp.check_call([sys.executable, "-m", "unittest", "discover", "-s", test_dir, "-v"])
-    print("[OK] unit tests passed")
+    ran = 0
+    for s in sorted(os.listdir(SKILLS_DIR)):
+        test_dir = os.path.join(SKILLS_DIR, s, "tests")
+        if os.path.isdir(test_dir) and any(
+            fn.startswith("test_") and fn.endswith(".py") for fn in os.listdir(test_dir)
+        ):
+            print(f"[TEST] discovering tests in skills/{s}/tests")
+            sp.check_call([sys.executable, "-m", "unittest", "discover", "-s", test_dir, "-v"])
+            ran += 1
+    assert ran > 0, "No test directories found under skills/*/tests"
+    print(f"[OK] unit tests passed ({ran} skill suite(s))")
 
 
 def main():
