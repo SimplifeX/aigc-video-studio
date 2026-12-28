@@ -129,6 +129,36 @@ class TestCanvasQueueGuard(unittest.TestCase):
         self.assertEqual(out["video_queue"]["safe_to_submit"], {"short": 1, "medium": 1, "long": 1, "ref2va": 0})
         self.assertEqual(out["recommended_poll_sec"], 150)
 
+    def test_align_task_node_id_and_merge_metadata_before_billing(self):
+        """回归：任务 id=job1 且 nodeId=v1 必须去重计 1 条 1.5 槽；同 ID 补全 videoMode=reference 计 2.0 槽；冲突则等待核实。"""
+        # 1. job1 -> nodeId=v1 不得重复计费
+        res1 = canvas_queue_guard.analyze_canvas(
+            {"nodes": [{"id": "v1", "type": "video", "status": "running", "metadata": {"model": "ch::minimax-h3", "seconds": 12}}]},
+            status_data={"summary": {"running": 1}, "tasks": [{"id": "job1", "nodeId": "v1", "status": "running"}]},
+        )
+        self.assertFalse(res1["needs_verification"])
+        self.assertEqual(res1["video_queue"]["active_count"], 1)
+        self.assertEqual(res1["video_queue"]["weighted_slots_used"], 1.5)
+
+        # 2. 节点缺 videoMode，实时任务带 videoMode=reference -> 合并后按 2.0 槽计，仅剩 1 条短镜
+        res2 = canvas_queue_guard.analyze_canvas(
+            {"nodes": [{"id": "v1", "type": "video", "status": "running", "metadata": {"model": "ch::minimax-h3"}}]},
+            status_data={"summary": {"running": 1}, "tasks": [{"id": "v1", "status": "running", "videoMode": "reference"}]},
+        )
+        self.assertFalse(res2["needs_verification"])
+        self.assertEqual(res2["video_queue"]["active_count"], 1)
+        self.assertEqual(res2["video_queue"]["weighted_slots_used"], 2.0)
+        self.assertEqual(res2["video_queue"]["safe_to_submit_short"], 1)
+
+        # 3. 节点与任务模式冲突 -> 转入 needs_verification 暂停放行
+        res3 = canvas_queue_guard.analyze_canvas(
+            {"nodes": [{"id": "v1", "type": "video", "status": "running", "metadata": {"model": "ch::minimax-h3", "videoMode": "frames"}}]},
+            status_data={"summary": {"running": 1}, "tasks": [{"id": "v1", "status": "running", "videoMode": "reference"}]},
+        )
+        self.assertTrue(res3["needs_verification"])
+        self.assertTrue(len(res3["merge_conflicts"]) >= 1)
+        self.assertEqual(res3["video_queue"]["safe_to_submit_short"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
