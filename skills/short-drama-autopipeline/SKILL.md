@@ -1,8 +1,8 @@
 ---
 name: short-drama-autopipeline
 description: 端到端全自动 AI 短剧制作流水线：从参考片或剧本出发，经角色资产表、moss 资产（三视图/场景）、qwen-image 参考分镜、选帧、H3 视频（原生音画）、到 ffmpeg/PIL 装配出成片。适用于用户要求「复刻某条视频」「全自动做一条短剧」「出成片」等对白/叙事/动作迁移类任务（含无限画布 MCP 规范、收片判真与断点续跑）；AI 电影级真动态音乐 MV 请走 ai-mv-film-studio，纯本地代码零画布 MV 请走 code-mv-studio。
-version: 2.0.0
-updated: 2026-12-22
+version: 2.1.0
+updated: 2026-12-28
 agent_created: true
 dependencies:
   required: []
@@ -66,11 +66,13 @@ Stage 6 收片装配  blob 收片 → 归一化与尺寸校验/音频与纯净�
 
 ## 常用脚本（本技能自带）
 
-- `scripts/preflight.py`——开工前六项环境自检（MCP 配置、画布快照、blob 目录、ffmpeg 滤镜与字幕路线、Python 依赖、中文字体）。
+- `scripts/preflight.py`——开工前六项环境自检（MCP 配置、画布快照、blob 目录、ffmpeg 滤镜/硬件编码器与字幕路线、Python 依赖、中文字体）。
+- `scripts/canvas_queue_guard.py`——配合实时 `generation_get_status` 使用的画布队列并发水位守护与 `<1KB` 紧凑状态摘要（4 档可配置经验估算、ID 跨源对齐与高风险提交拦截）。
 - `scripts/character_check.py`——Stage 1 角色资产表 `characters.json` 最小硬校验（含八项字段与结构化声线锚校验）。
-- `scripts/collect_blobs.py`——跨平台从 Edge/Chrome IndexedDB blob 目录按字节消费式收图/收片，防同字节串图并输出 `manifest.json`。
-- `scripts/contact_sheet.py`——拼验收联系表（自动中文字体探测、实测宽截断、按扩展名保存）。
-- `scripts/f0_check.py`——人声基频检测（60–1000Hz、半频错判修正、支持对照 `characters.json` 的 `voice_ref_hz` 验收）。
+- `scripts/collect_blobs.py`——跨平台从 Edge/Chrome IndexedDB blob 目录按字节原子同步收图/收片（`os.scandir`、全量校验增量跳过、CoW 写时复制、大小写防碰撞与并发拷贝）。
+- `scripts/parallel_assemble.py`——Stage 6 硬件编码探活、并行内容寻址增量归一化、音画差硬检与 `-c copy` 零重编码流拷贝拼接。
+- `scripts/contact_sheet.py`——拼验收联系表（自动中文字体探测、实测宽截断、JPEG DCT 降采样与低内存流式并发拼贴）。
+- `scripts/f0_check.py`——人声基频检测（分块向量化 FFT 提速、60–1000Hz、半频错判修正、支持单进程多镜并行批量验收与 `voice_ref_hz` 对照）。
 
 ## 交付形态
 

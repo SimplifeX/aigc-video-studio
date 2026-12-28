@@ -4,7 +4,7 @@
 
 一套仓库覆盖 **3 条互相正交、零规则冲突的视频创作产线**，外层按 Antigravity Plugin 标准统一管理版本与发版，内层保持 3 个独立轻量 Skill 按需精准触发。
 
-- **当前版本**：`2.0.0`（2026-12-22）
+- **当前版本**：`2.1.0`（2026-12-28，性能优化与可靠性增强版本）
 - **兼容宿主**：Antigravity（原生 Plugin 或独立 Skill）、WorkBuddy、Cursor、Claude Code、Codex 等支持 `SKILL.md` 规范的 Agent 客户端
 
 ---
@@ -68,7 +68,7 @@ cp config.example.json config.json
 python3 scripts/preflight.py --config config.json
 ```
 
-运行全仓库校验（YAML 元数据 + 零本机路径泄漏 + 9 项回归单测）：
+运行全仓库校验（YAML 元数据 + 零本机路径泄漏 + 3 技能共 41 项回归单测；已接入 GitHub Actions CI 自动执行）：
 
 ```bash
 python3 scripts/release_check.py
@@ -104,26 +104,31 @@ python3 scripts/release_check.py
 
 ```text
 aigc-video-studio/
+├── .github/workflows/ci.yml            # GitHub Actions CI（自动运行 release_check.py）
 ├── plugin.json                         # Antigravity 原生插件清单
 ├── README.md                           # 套件总览与安装指南
 ├── CHANGELOG.md                        # SemVer 版本演进记录
 ├── scripts/
 │   ├── install.sh                      # 一键本地安装/同步脚本
-│   └── release_check.py                # 发版前自动护栏校验（路径/YAML/单测）
+│   └── release_check.py                # 发版前自动护栏校验（路径/YAML/多技能单测发现）
 └── skills/
     ├── short-drama-autopipeline/       # 技能 1：AI 短剧与视频复刻流水线
     │   ├── SKILL.md
     │   ├── config.example.json
     │   ├── requirements.txt
     │   ├── references/                 # 分镜、H3 参数、焦段与 11 种运镜、自审装配、画布操作、断点续跑
-    │   ├── scripts/                    # preflight / character_check / collect_blobs / contact_sheet / f0_check
-    │   └── tests/                      # 9 项回归测试
+    │   ├── scripts/                    # preflight / canvas_queue_guard / character_check / collect_blobs / parallel_assemble / contact_sheet / f0_check
+    │   └── tests/                      # 30 项回归与性能/可靠性测试
     ├── ai-mv-film-studio/              # 技能 2：AI 电影级真动态 MV 工作流
     │   ├── SKILL.md
-    │   └── references/                 # 连续性、60+ 镜调度、越界体检与 420px 复核
+    │   ├── references/                 # 连续性、60+ 镜调度、硬编双档渲染、越界体检与 420px 复核
+    │   ├── scripts/                    # check_durations / whisper_word_align
+    │   └── tests/                      # 8 项回归测试
     └── code-mv-studio/                 # 技能 3：零画布纯代码程序化 MV 工作流
         ├── SKILL.md
-        └── references/                 # Remotion 60fps VibeMotion & Puppeteer/p5.js 立体绘本
+        ├── references/                 # Remotion 60fps VibeMotion & Puppeteer/p5.js 立体绘本
+        ├── scripts/                    # render_p5_parallel.mjs
+        └── tests/                      # 3 项回归测试
 ```
 
 ---

@@ -7,8 +7,8 @@ description: >-
   适用于用户要求「不用画布做 MV」「做一支 VibeMotion」「做立体书/立体绘本 MV」「按这首歌做动态歌词/动效 MV」「纯代码程序化渲染音乐视频」等场景；
   AI 电影级画布音乐 MV 请走 ai-mv-film-studio，对白类 AI 短剧与视频复刻请走 short-drama-autopipeline。
   内置音乐 DNA 原创原则、faster_whisper 词级打轴零裁切铁律、防人物抽搐 BPM 平滑包络与抖音画面 OCR 合规风控。
-version: 2.0.0
-updated: 2026-12-22
+version: 2.1.0
+updated: 2026-12-28
 ---
 
 # 纯代码程序化 MV 制作工作流（VibeMotion × 立体绘本）

@@ -7,8 +7,8 @@ description: >-
   适用于用户要求「做一支 MV 电影」「按这首歌和创意方案制作完整 MV」「AI 动画/绘本/定格风 MV 成片」
   或对既有 MV 进行分镜精修、连贯性返修与定版验收；纯本地代码零画布 MV 请走 code-mv-studio，
   对白类 AI 短剧请走 short-drama-autopipeline。
-version: 2.0.0
-updated: 2026-12-22
+version: 2.1.0
+updated: 2026-12-28
 ---
 
 # AI 电影级 MV 制作工作流（无限画布全真动态 × Remotion 精编）

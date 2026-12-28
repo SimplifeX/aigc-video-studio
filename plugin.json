@@ -1,6 +1,6 @@
 {
   "name": "aigc-video-studio",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "End-to-end AIGC video production plugin bundling 3 complementary skills: AI short dramas (short-drama-autopipeline), cinematic AI music videos (ai-mv-film-studio), and zero-canvas programmatic code MVs (code-mv-studio).",
   "author": {
     "name": "SimplifeX",
