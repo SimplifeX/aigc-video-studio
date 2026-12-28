@@ -103,6 +103,40 @@ class TestP5ParallelRunner(unittest.TestCase):
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertIn("参数不匹配", mismatch.stderr)
 
+    def test_error_mode_probes_audio_stream_not_container_duration(self):
+        """回归：4s 视频轨 + 2s 音频轨混合容器在 --audio-sync error 下必须拒绝（不误信 4s 容器总时长）。"""
+        if not shutil.which("node") or not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("node/ffmpeg/ffprobe unavailable")
+
+        mixed = os.path.join(self.tmp, "mixed_v4_a2.mp4")
+        sp.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=160x90:r=24:d=4",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", mixed,
+            ],
+            check=True,
+        )
+        r_err = sp.run(
+            [
+                "node", RUNNER, "--root", self.tmp, "--frames", "120", "--fps", "30",
+                "--audio", mixed, "--audio-sync", "error", "--encoder", "libx264", "--dry-run",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_err.returncode, 0)
+        self.assertIn("音频时长", r_err.stderr)
+
+        r_pad = sp.run(
+            [
+                "node", RUNNER, "--root", self.tmp, "--frames", "120", "--fps", "30",
+                "--audio", mixed, "--audio-sync", "pad", "--encoder", "libx264", "--dry-run",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_pad.returncode, 0, r_pad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

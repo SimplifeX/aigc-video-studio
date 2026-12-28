@@ -314,15 +314,60 @@ function startStaticServer(root, entry) {
   });
 }
 
+function parseFraction(frac) {
+  if (!frac || frac === '0/0' || frac === 'N/A') return 0;
+  if (String(frac).includes('/')) {
+    const [num, den] = String(frac).split('/');
+    const d = Number(den);
+    return d > 0 ? Number(num) / d : 0;
+  }
+  return Number(frac) || 0;
+}
+
 function probeAudioDuration(audioPath) {
-  const out = execFileSync(
+  const raw = execFileSync(
     'ffprobe',
-    ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', audioPath],
+    [
+      '-v', 'error', '-select_streams', 'a:0',
+      '-show_entries', 'stream=codec_type,duration,duration_ts,time_base',
+      '-of', 'json', audioPath,
+    ],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-  ).trim();
-  const dur = Number(out);
+  );
+  const info = JSON.parse(raw);
+  const streams = info.streams || [];
+  if (streams.length === 0) {
+    throw new Error(`指定的音频文件缺少有效音轨 a:0: ${audioPath}`);
+  }
+  const a0 = streams[0];
+  let dur = Number(a0.duration);
   if (!Number.isFinite(dur) || dur <= 0) {
-    throw new Error(`无法读取音频时长: ${audioPath}`);
+    const tb = parseFraction(a0.time_base);
+    const dts = Number(a0.duration_ts);
+    if (tb > 0 && Number.isFinite(dts) && dts > 0) {
+      dur = dts * tb;
+    }
+  }
+  if (!Number.isFinite(dur) || dur <= 0) {
+    // 若流头无 duration（如部分无头封装），逐包读取 a:0 实际音频时长，绝不盲用可能含更长视频轨的容器总时长
+    const pktRaw = execFileSync(
+      'ffprobe',
+      ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'packet=pts_time,duration_time', '-of', 'json', audioPath],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const pkts = JSON.parse(pktRaw).packets || [];
+    let maxEnd = 0;
+    let sumDur = 0;
+    for (const p of pkts) {
+      const pt = Number(p.pts_time);
+      const dt = Number(p.duration_time);
+      if (Number.isFinite(dt) && dt > 0) sumDur += dt;
+      if (Number.isFinite(pt) && Number.isFinite(dt) && pt + dt > maxEnd) maxEnd = pt + dt;
+    }
+    dur = maxEnd > 0 ? maxEnd : sumDur;
+  }
+  if (!Number.isFinite(dur) || dur <= 0) {
+    throw new Error(`无法确认音轨 a:0 实际时长: ${audioPath}`);
   }
   return dur;
 }
